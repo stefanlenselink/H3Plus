@@ -351,25 +351,19 @@ did not change the words / samples. Also … "Menu" and "Confirmed" and … "Cha
 
 ### §40.12.1 The per-event voice pointer table @`0x01E9F1C4`..`0x01E9F294`
 
-Contiguous u32 LE array in `work/app_dec.bin` (file `0x9F1C4`..`0x9F294`); every entry is a
+Contiguous u32 LE array in `work/app_dec.bin` (file `0x9F1C4`..`0x9F298`); every entry is a
 pointer to a path string `storage/res_nor/C/tone/<name>.*` in the pool at file
-`0x86B44`..`0x87BA0` (133 strings). Index is relative to `0x01E9F244` (= index 0):
+`0x86B44`..`0x87BA0` (133 strings).
 
-| idx | prompt | idx | prompt | idx | prompt |
-|---|---|---|---|---|---|
-| −33..−14 | `zero` `one` … `nine` | 6 | `low_voltage` | 14 | `bt_mode` |
-| −12..−5 | `twenty` `thirty` … `ninety` | **7** | **`channel_m`** | **15** | **`bt_conn`** |
-| −4 | `hundred` | **8** | **`frequency_m`** | **16** | **`bt_dconn`** |
-| −2 | `en_and` | **9** | **`confirm`** | 17 | `fm_mode` |
-| 0 | `d_sound` | 10 | `cancel` | 18 | `call_rem` |
-| 1 | `tx_timeout` | 11 | `on` | 19 | `d_sound2` |
-| 2 | `welcome` | 12 | `off` | 20 | `rx_sound` |
-| 3 | `lock` | **13** | **`menu`** | | |
-| 4 | `unlock` | | | | |
-| 5 | `save_mode` | | | | |
-
-All six prompts the user asked about are in this table (7, 8, 9, 13, 15, 16). The table base
-has **zero absolute references** in the image — it is reached by computed addressing.
+**CORRECTED 2026-11-24 ([ch. 42 §42.1](42-tone-triggers-and-audio-routing.md#421-the-tone-tables--corrected-slot-scheme)):**
+the table is **53 absolute slots**; the earlier relative-index scheme (idx rel. `0x9F244`) was
+wrong. True slots: 0..28 digits `zero`..`hundred`, 29 NULL, 30 `en_and`, 31 NULL, 32 `d_sound`,
+33 `tx_timeout`, 34 `welcome`, 35 `lock`, 36 `unlock`, 37 `save_mode`, 38 `low_voltage`,
+**39 `channel_m`, 40 `frequency_m`, 41 `confirm`, 42 `cancel`, 43 `on`, 44 `off`, 45 `menu`,
+46 `bt_mode`, 47 `bt_conn` (`0x2f`), 48 `bt_dconn` (`0x30`), 49 `fm_mode`, 50 `call_rem`,
+51 `d_sound2`, 52 `rx_sound`**. 8 per-language clones @`0x01EBC9D8 + n*0xD4` (n=0..7) selected
+by language byte `DAT_00011342`. The table base has **zero absolute references** — computed
+addressing.
 
 ### §40.12.2 How a prompt is played (`FUN_01e5e4e2`, the tone runner)
 
@@ -451,9 +445,10 @@ entire internal 1 MiB is CRC-proven free of any tone data).
   `confirm`, `channel_m`, `frequency_m`), and the res bank holds a single set — the SDK's
   `addToneNameMapLang("en", …)` mechanism renames labels, not files, and TIDRADIO shipped one
   bank. (Static inference from the table + SDK; the bank contents themselves unread.)
-* **Per-event mapping** is exactly the table in §40.12.1: connect→idx 15 `bt_conn`,
-  disconnect→idx 16 `bt_dconn`, menu open→idx 13 `menu`, confirm→idx 9 `confirm`,
-  channel-mode→idx 7 `channel_m`, frequency-mode→idx 8 `frequency_m`.
+* **Per-event mapping** (corrected slots, ch. 42): connect→47 `bt_conn`, disconnect→48
+  `bt_dconn`, menu open→45 `menu`, confirm→41 `confirm`, channel-mode→39 `channel_m`,
+  frequency-mode→40 `frequency_m`. Issue sites traced in
+  [ch. 42 §42.3](42-tone-triggers-and-audio-routing.md#423--the-bt_connbt_dconn-issue-sites--the-bt-task-main-loop-fun_01e60e44).
 * **Corollary for §40.11.2/§40.11.5:** those sections' "NOR volumes empty / `res.bin` no
   content" statements remain true **for the internal 1 MiB chip**; `res_nor` is NOT empty —
   its content was simply never addressable from the bootloader. The "128 Mb external
