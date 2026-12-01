@@ -441,45 +441,130 @@ HFP ch 6). This is NOT a bind attempt — every dead lever in ch. 39 §39.3 trie
 to *force* a bind; this one *preserves* the native bind and only repairs a
 handle around our own dial.
 
-**Sites (current = JK-5, §39.23; hook unchanged since JK-3, §39.19):**
-classifier-store hook `0x01E7EC98` (`52 ee 54 1d` =
-`b[r5+0xD4] = r1` — the classifier `FUN_01e7ec28`'s authoritative routing-byte
-store, the SOLE place mode is decided and written → `call 0x01EA7722` =
-`81 ea 43 45`) + 252 B cave `0x01EA7722..0x01EA781E` (14 B preamble
-`7904 0516 1016 80ea0200 5016 5904` — push `{rets,r9-r4}` pairing with the
-classifier epilogue, stash + mode-arg pass + return — + 238 B **compiled-C**
-body @`0x01EA7730`, source `work/ch39/jk5_c.c`, clang
-`--target=pi32v2-unknown-unknown -mcpu=r3 -Oz -mllvm -pi32v2-large-program`,
-link-at-VA, zero relocations). The tbh site `0x01E61270` is stock again (the
-JK-1/JK-2 hook there saw stale bytes on BT-task events 6/7 — lesson §39.16 +
-§39.18). State machine (RAM statics: state u32 `0x1C010` magic `0x4A4B…` —
-power-on garbage-tolerant, saved handle u16 `0x1C014`, BTN addr scratch
-`0x1C018`/`0x1C01C`, saved Jabra BD_ADDR `0x1C020`/`0x1C024`
-(JK-5)): body writes `*b = mode` FIRST (replicates the stock
-store for every mode, incl. transient ones — passthrough-identical when not
-engaging); `mode==3 && state==0 && exactly-one-conn-record-inuse` (slots
-`0x1A5B8`/`0x1A5D4`, inused bit `0x20` of byte `+0x12`, ch. 27 §27.1) → save
-`_DAT_00010372` + capture the sole record's BD_ADDR → RAM `0x1C020..25`
-(JK-5), state := `ST_DIAL`, post `USP(1,6,&BTN 6F:E5:E7:FB:12:4F)`
-**DIRECT** @`0x01E1792E` (NEVER the dial wrapper `0x01E600B4` — its `0x4A`
-preamble kills the incumbent SPP, §37.16); `mode==1 && ST_DIAL` → SPP-open
-`FUN_01e1782C(0x1C018,0,0x1101)` (the §39.20 keying fix) → restore
-`_DAT_00010372` + rewrite the app record addr `0x102F1..6` from
-`0x1C020..25` (the 0x3e sink `FUN_01e5af40` rewrote the WHOLE record —
-§39.22 consistency fix) → `ST_DONE`
-**TERMINAL** — one dial per boot, no `0xF0` re-arm, a re-dial loop is
-structurally impossible. **Known gap:** no teardown repair (echo after Jabra
-power-off is stock-unpatched; card S7 observes). Button-first = stock
-passthrough. **No NOPs anywhere** — `is_1t2_connection` is FALSE with
-conn-num=2 + one active link so cmd 1 proceeds (§39.14 decode of
-`0x01E179E0..A2A`).
+**Sites (current = JK-15, §39.48; classifier hook unchanged since JK-3, §39.19;
+★ NEW 6th site = the boot-dial redirect hook `0x01E19EEC`; the state-machine prose
+below this site list describes the JK-10..13 machine and is HISTORY — the current
+cave body is JK-15, see Current build below):**
+classifier-store hook `0x01E7EC98` (`52 ee 54 1d` = `b[r5+0xD4] = r1` → `call 0x01EA7722` =
+`81 ea 43 45`) + tbh connect-complete hook `0x01E61270` (`50 ee 64 0d` = `r0 = b[r6+212]` →
+`call 0x01EA7780` = `82 ea 86 32`, resume `0x01E61274`) + **JK-11 bail hook** `0x01E17A2A` (`80 f8 cb 00` = `if (r0 != 0) goto 0x01E17BC4` → `c4 ea b7 8d` = `goto32 0x01EA959C`) + 28 B stub `0x01EA959C` (cross-version ALLZERO window len 53, 0 inbound pointers; `work/ch39/jk11_stub.S` + patched goto32 slots) + **JK-15 boot-dial redirect hook** `0x01E19EEC` (`02 e1 09 e0` = `r2 = r14 + 0x9` →
+`c4 ea 36 6c` = `goto32 0x01EA775C`, resume `0x01E19EF0` `40 21` untouched)
++ 242 B cave `0x01EA7722..0x01EA7814`
+(14 B preamble `7904 0516 1016 80ea0200 5016 5904` = push `{rets,r9-r4}` + `r5 = r0` +
+`r0 = r1` + call body + `r0 = r5` + pop; ★ MODE IS IN r1 at the classifier site and the BODY
+MUST carry its own prologue — a missing body prologue decodes clean in objdump yet fails every
+sim case, lesson §39.37 — + 228 B **hand-assembled** body @`0x01EA7730`, source
+`work/ch39/jk15_a.S` via the pi32v2-isa oracle assembler, zero relocations; TRIPLE ENTRY:
+`jkc` @`0x01EA7730` classifier tail, `jkr` @`0x01EA775C` boot-dial redirect stub,
+`jkb` @`0x01EA7780` tbh arm entry). State machine (RAM statics: state u32 `0x1C010` magic
+`0x4A4B…`, low byte 1 = ST_DIAL (byte 1 unused in JK-10 — ONE-SHOT, no retry countdown),
+3 = ST_BIND (landed, audio bind deferred to the tick), 2 = ST_DONE; `0x1C014` unused, BTN addr
+scratch `0x1C018`/`0x1C01C`, saved joiner BD_ADDR `0x1C020`/`0x1C024` + handle `0x1C026`):
+`jkb` (tbh — fires on EVERY connect-complete incl. incoming auto-joins): `state==0` (one-shot
+per boot) && `exactly-one-conn-record-inuse` (slots `0x1A5B8`/`0x1A5D4`, inused bit `0x20` of
+byte `+0x12` — XOR of flag bytes `0x1A5CA`/`0x1A5E6`, ch. 27 §27.1) && sole record != BTN
+`6F:E5:E7:FB:12:4F` (button-first = no-arm reverse guard) → capture the record's
+BD_ADDR+handle → `0x1C020..26`, write the BTN constant → `0x1C018`, state := `0x4A4B0001
+ST_DIAL`, post `USP(1,6,&BTN)` **DIRECT** @`0x01E1792E` ONCE (the JK-4/5 field-proven landing
+form; the 500 ms flood is DELETED — D4-2 churned the button LED but the ACL never completed,
+§39.36; NEVER the dial wrapper `0x01E600B4` — its `0x4A` preamble kills the incumbent SPP,
+§37.16); returns the routing byte UNCHANGED (`r6 = 0x0000B390; r0 = b[r6+212]` before the pop
+— no r6-liveness risk across the call). `jkc` (classifier): writes `*b = mode` FIRST
+(replicates the stock store for every mode — passthrough-identical when not engaging);
+`mode != 1` → return (mode-3 radio-dialed connects = stock bind, no arm — §39.36);
+`mode==1 && ST_DIAL` → SPP-open `FUN_01e1782C(0x1C018,0,0x1101)` (the §39.20 keying fix) →
+restore `_DAT_00010372` + rewrite the app record addr `0x102F1..6` from `0x1C020..25` (the 0x3e
+sink `FUN_01e5af40` rewrote the WHOLE record — §39.22 consistency fix) → byte0 := 3 `ST_BIND`
+— the case-7 enabler pair `FUN_01e50398(1)` + `FUN_01e503ca(1)` is NOT called in this
+dispatcher context (the JK-7 freeze root-cause suspect, §39.30) — and posts TMRADD(0, `jkt`,
+500 ms) @`0x01E249CE` ONCE; the top-level `jkt` tick runs MIC+SPK then `ST_DONE` (the JK-8
+deferred bind, §39.31, kept in JK-10) → **TERMINAL** — one bind per boot, no `0xF0` re-arm.
+**Known gap:** no teardown repair (echo after Jabra power-off is stock-unpatched; card S7
+observes). Button-first = stock passthrough (tbh reverse guard). **No NOPs anywhere**; the
+JK-11 bail stub is a redirect, not a NOP: §39.39 ROOT-CAUSED the JK-10 zero-churn to the
+`is_1t2_connection` bail @`0x01E17A2A` SILENTLY DROPPING every cmd-1 dial while a link is up
+(§37.16 decode `(h[0x1A682]&7)==conn_num` = TRUE with the Jabra ACL up — the §39.14 "FALSE
+with one link" reading was wrong; v3b never re-dialed, v4's GLOBAL NOP fired but crashed
+§37.17). The stub forwards to the stock post path `0x01E17A2E` ONLY when `r0 == 0` (is_1t2
+false anyway) or state `0x1C010 == 0x4A4B0001 ST_DIAL` (our one-shot window); otherwise the
+stock drop `0x01E17BC4` is preserved byte-for-byte ⇒ the v4 crash class is structurally
+excluded. r0 preserved; only r1/r2 clobbered (dead after the stock `call is_1t2`). Stub sim
+`work/ch39/jk11_stub_sim.sh` 6/6.
 
-**Exclusivity:** shares the `0x01EA7722` cave run — mutually exclusive with
+**Exclusivity:** shares the `0x01EA7722` cave run AND the tbh hook site
+`0x01E61270` (JK-11 patches both) AND the bail site `0x01E17A2A` (shared with the R4/ch. 37
+v4 `inchfpbail` global NOP — mutually exclusive) — mutually exclusive with
 `--incoming-mode3`/`--incoming-hfp`/`--incoming-redial`/`--redial-*`,
 `--bind-c`, `--led-probe`, `--cmd5-target`/`--cmd5-handle`, `--gate-close`,
-`--r1-*`, `--d1-target-wait` (JK-3 itself leaves the tbh site `0x01E61270`
-stock; those options patch it). Intended base = S1 (`--bt 4 --PTT=BT-PTT
+`--r1-*`, `--d1-target-wait`. Intended base = S1 (`--bt 4 --PTT=BT-PTT
 --PTT2=BT-PTT2 --OD-PTT=PTT` + E7 kick-NOPs + `--conn-num=2`).
+
+**Current build (2026-12-01):** **JK-17 TIMER-WAKE** (§39.54/55) — image `work/ch39_jk17.bin` `0aaf1300edd282f30a12da1a1b6b8eeabad59ee1e8abb822b481d288eb807a72` = S1 + `--jabra-keep` (279 B over TWO sectors `0x066000`+`0x0AC000`, uboot equal): 296 B cave @`0x01EA7722` (HARD window end `0x01EA7849`) behind tbh hook `82ea5732` — JK-16 mailbox arm UNCHANGED + 3 s TMRADD tick (cap 20) posting `USP(1,6,mailbox)` as wake generator + CLEAR-ON-SUCCESS (both records inuse → zero mailbox + ST_DONE → hijack closed). §39.54 decode: USP DEFER-vs-PROCESS-NOW flag `b[0x1C0A6]` — process-now = caller-context churn never lands (explains the whole 0/15 series), deferred event-1 consumer = the only landing path. Suites 0/0, `--show` clean JK-15/JK-16/S1 (jk16legacy teach), jl_sim 14/14 (`work/ch39/jk17_sim.sh`); stage `work/ch39_jk17.sh` + card `work/ch39_jk17c.sh`; **UNTESTED** → §39.56 (P1b churn-wake decisive, P2b SPP session, P4 hijack-gone).
+**Prior state (2026-12-01):** **JK-16 FIELD-FAILED §39.53** (goal miss #13: event-0 spontaneous recurrence DEAD 0/10 — dispatcher needs a wake; ★ GOLD: armed mailbox `0x1A5F1` + dispatcher wake LANDS the button WITH the Jabra link up = first with-link-up dial success; hijack hazard: armed mailbox never clears → every menu-Connect dials BTN + VM-last poisoning; must not ship daily; radio holds `eedbe862…`; NEXT = user picks (a) **JK-17** timer-wake + clear-on-success [RECOMMENDED] / (b) stop at S1 → §39.54.)
+**Prior build (2026-12-01, FIELD-FAILED §39.53):** **JK-16 ARM-MAILBOX** (§39.51/52) — image `work/ch39_jk16.bin` `eedbe862d4f9e107b2ed654602411b524f4afe1d7811f1d2b555bd3131f644af` = S1 + `--jabra-keep` REWIRED (119 B over TWO sectors `0x066000`+`0x0AC000`, uboot equal): 122 B arm-mailbox body @`0x01EA7722` (window kept 242 B zero-padded) behind the tbh hook `82ea5732` @`0x01E61270` ONLY (classifier/bail/redirect/stub hooks retired to stock, states kept for recognition + generic teach loop for the 16 sibling window sites); guards state==0 + exactly-one-inuse XOR + sole!=BTN; writes BTN byte-wise into the vendor re-dial mailbox `0x1A5F1` + ST_ARMED `0x4A4B0001`; the VENDOR event-0 engine `0x01E21BC4` (epilogue `0x01E2232E` fold → `USP(1,6,mailbox)` → consumer `0x01E21E54` → dial starter `0x01E2193A`) dials the button — the cave NEVER calls USP; §39.39 bail decode corrected (§39.51: `0x01E17A2A` = SCO 0x1E branch); suites 0/0, --show clean JK-15+S1, jl_sim 7/7 (`work/ch39/jk16_sim.sh`; BTN compare = dword `0xFBE7E56F` + halfword `0x4F12`); stage `work/ch39_jk16.sh` + card `work/ch39_jk16c.sh`; **UNTESTED** → §39.53 (P1b event-0 recurrence = THE decisive test, P2b SPP session).
+**Prior state (2026-11-30):** no current build — **JK-15 FIELD-FAILED §39.50** (goal miss #12, boot-dial race: Jabra incoming page usually wins first; button-win 1/4 and its mirror-dial never landed — raw USP with a link up never lands in EITHER direction; hijack steals the reliable stock Jabra reconnect). Radio holds JK-15 `abb18236…` (not daily-driver grade; S1 installer `sudo bash work/ch32_bt_e7.sh`). NEXT = user picks (a) **JK-16** bind-stays-on-Jabra + button-second via R5 mailbox `0x1A5F1` + dispatcher epilogue (the ONLY with-link-up dial form ever landed; static pass for the fold trigger first) [RECOMMENDED] / (b) race tweak (pointless) / (c) stop at S1 → §39.51.
+**Prior build (2026-11-29, FIELD-FAILED §39.50):** **JK-15 BOOT-DIAL REDIRECT** (§39.48/49) — image
+`work/ch39_jk15.bin` `abb18236aba126c16ef18575a603bc89bda081499738f12c0d4638c4e5cd24b3` =
+S1 + `--jabra-keep` (262 B over SIX sectors `0x01C000`+`0x01E000` (NEW)+`0x066000`+`0x083000`+
+`0x0AC000`+`0x0AE000`, uboot equal); stage `work/ch39_jk15.sh` + card `work/ch39_jk15c.sh`.
+Design B-v2 (user picked option (b) after the §39.47 gate killed dial-while-connected):
+hijack the STOCK boot reconnect dial — which LANDS reliably (user hardware repro) — ONCE per
+boot. `jkr` @`0x01EA775C` (hook `0x01E19EEC` `02 e1 09 e0`→`c4 ea 36 6c`, resume `0x01E19EF0`):
+state==0 → ST_WAIT_BTN `0x4A4B0005` + r2 := BTN buffer `0x1C018` (the stock dial insn then pages
+the BUTTON instead; reconnect record `0x1A4C9` keeps the Jabra addr UNTOUCHED); any other state
+→ replay the insn + goto resume (stock reconnect fully intact). `jkb` @`0x01EA7780` (tbh hook
+`82 ea 86 32`): ST_WAIT_BTN + exactly-one-conn-record XOR gate + sole record == BTN (button
+landed) → GUARD stock record == BTN? (VM-last WAS the button → ST_DONE, button-only limitation,
+never dial a connected device) else ST_DIAL + SINGLE-SHOT `USP(1,6,0x1A4C9)` = dial the stored
+Jabra — the E6 §27.11-proven outgoing-second form; the bail stub passes it while ST_DIAL. `jkc`
+@`0x01EA7730`: store-first + ST_DIAL && mode==3 (Jabra name result = NATIVE audio bind starting)
+→ ST_DONE (releases the bail bypass). NO retry timer (jkt dropped for cave budget — E6 landed
+first try; residual: Jabra never lands → bypass open until reboot = the JK-11-proven-safe class).
+Body 228 B / cave 242 B; oracle 0 `???`, jl_sim 18/18 (`work/ch39/jk15_sim.sh`), both suites 0/0.
+LESSON (sim-caught): `b[rN+disp>127]` byte loads execute WRONG-ADDRESS reads despite correct
+rendering — use an explicit base register. **FIELD-RAN 2026-11-30 (§39.50): GOAL FAIL #12** — race model: Jabra incoming page wins ~3/4 (button page then never completes); button-win 1/4 lands the button but the mirror-dial never lands (0/1); bind pins to the race winner either way → route dead at root; voice-prompt cut-off at landing = bind engages (positive).
+**Prior build (2026-11-29):** **JK-13 BOUNDED-RETRY** (§39.45/46) — image `work/ch39_jk13.bin`
+`d2b20cc636ef08d5541aba58babd625c6655d5379abbb69a5c1bd965bd1c9c46` = S1 + `--jabra-keep` (308 B
+over five sectors `0x01C000`+`0x066000`+`0x083000`+`0x0AC000`+`0x0AE000`, uboot equal); stage
+`work/ch39_jk13.sh` + card `work/ch39_jk13c.sh`. §39.45 hardware: JK-12 tail-free ran 5 cold
+boots, ALL churn ZERO landings ZERO freezes ⇒ the LAND RATE (not the tail) is the immediate
+wall, and the lone JK-11 landing may have been the stock boot-reconnect dial (attribution
+confound). JK-13 = bounded retry + landing detection, tail STILL disabled: `jkb` @`0x01EA77B0`
+(tbh hook `82ea9e32`) arm + first dial + `TMRADD(0, jkt, 1000)`; `jkt` retries `USP(1,6,BTN)`
+6x @1000 ms (counter `0x1C028`; give-up ST_DONE releases the bail bypass); `jkc` store-first +
+ST_DIAL→ST_LANDED `0x4A4B0004` detector. Body 280 B / cave 294 B (`0x01EA7722..0x01EA7848`);
+oracle 0 `???`, jl_sim 20/20, both suites 0/0. E2 decisive gate: landing + STABLE 60 s = our
+tail caused the JK-11 freeze -> JK-14 defer-to-tick; landing + FREEZE = stock dual-connect
+wall; 10 boots no land = dial-while-connected route dead. **FIELD-RAN 2026-11-29 (§39.47): 0/10 boots landed, zero freezes — §39.46 gate HIT, dial-while-connected route DEAD. User repro: the stock boot-reconnect dials the button (VM last-device) and LANDS reliably; static recon found the SDK knob `__set_auto_conn_device_num` (`_stack_config` `0xBF39`, blob `0x01EC2064`+21 = `0x11`, bit layout unpinned) = the JK-15 boot-window two-dial door; options (a) JK-14 patience retry 12x/60 s first +5 s / (b) JK-15 auto_conn boot two-dial / (c) stop here. Radio holds JK-13 as stable daily driver.**
+**Prior build (2026-11-28):** **JK-12 TAIL-FREE DIAG** (§39.43/44) — image `work/ch39_jk12.bin`
+`2a6443decc296b5e424ecab322710cb19f873afce5eac2a7356b4c5fd2b5523f` = S1 + `--jabra-keep` (184 B
+over five sectors `0x01C000`+`0x066000`+`0x083000`+`0x0AC000`+`0x0AE000`, uboot equal); stage
+`work/ch39_jk12.sh` + card `work/ch39_jk12c.sh` (E2 decisive gate: landing + STABLE 60 s = our
+tail caused the JK-11 freeze -> JK-13 defer-all-side-effects-to-top-level-tick; landing +
+FREEZE tail-free = stock simultaneous dual-connect wall). §39.42 HARDWARE-CONFIRMED the §39.39
+root cause: the bail bypass pages the button on nearly every armed boot (LED churn vs ZERO in
+JK-8/9/10) and ONE landing was achieved = first-ever auto-join two-device moment, followed by
+freeze + auto-reboot AT the connect instant = first live execution of the `jkc` tail / `jkt`
+bind (log `work/logs/ch39_jk11d_card_20261128_134901.txt`). JK-12 localizes the crash: `jkc` =
+12 B store-first passthrough (`7404c2ff64b40000a8405404`: push frame, `b[0xB464]=r0`, pop-ret -
+no SPP open, no restore writes, no ST_BIND, no TMRADD), `jkt` = 4 B dead stub (`74045404`),
+`jkb` + bail stub + all three hooks byte-identical to JK-11. sim 14/14, both suites 0/0.
+**UNTESTED - verdict §39.45.** Prior:
+**Prior build (2026-11-27):** **JK-11** (§39.39/40) — image `work/ch39_jk11.bin`
+`cb9ae1d1…` = S1 + `--jabra-keep` (301 B over sectors `0x01C000`+`0x066000`+`0x083000`+
+`0x0AC000`+`0x0AE000`, uboot equal); stage `work/ch39_jk11.sh` + card `work/ch39_jk11c.sh`
+(S3 = churn + land ≤10 s NOW EXPECTED = root-cause test; **NEW S3e = reboot watch within
+60 s of the connect tone = bail-stub regression gate, STOP**); stub sim 6/6, body jl_sim
+24/24, objdump + oracle 0 `???`, both suites 0/0. **FIELD-RAN 2026-11-28 (§39.41): GOAL FAIL #11
+— INCONCLUSIVE on the root-cause test** (S3 n boot 1 with NO LED observation; **bail stub SAFETY
+PASS** — zero freezes, zero reboots, all stock paths + reverse guard intact, healthy Jabra-first
+daily driver; deferred bind never exercised; S9b=y on second cold boot ambiguous = possible
+first-ever landing). Clarification card `work/ch39_jk11d.sh` (NO flash: D1 control churn / D2
+button-advertising-first / D3 goal probes / D4 repeat boots) → §39.42. Prior:
+**JK-10** (§39.37) `work/ch39_jk10.bin` `68393b8c…` **FIELD-RAN 2026-11-27 GOAL FAIL
+(§39.38)** — S3 n, one-shot dial never landed, ZERO button-LED churn; machinery VALIDATED
+zero freezes (arm/tail/deferred-bind kept byte-identical in JK-11); root cause found
+statically §39.39 = the `is_1t2` bail drops cmd-1 while a link is up.**
 
 **Status:** BUILT 2026-11-19 ([findings/39](../findings/39-two-device-master-plan.md)
 §39.15). **JK-1 (218 B cave, no early gate) FLASHED + FIELD-FAILED 2026-11-19
@@ -523,7 +608,64 @@ orphaned legacy cave payloads at offsets 54/134/174/206/212 → 25 failures →
 0). Image `work/ch39_jk5.bin` sha `614e4e01…` = S1 + sectors
 `0x083000`+`0xAC000` only (237 B), uboot equal; stage `work/ch39_jk5.sh` +
 card `work/ch39_jk5c.sh` (decisive S4b = Jabra survives 3 consecutive TX).
-**Radio on JK-4 `5f3e3de9…`; JK-5 UNTESTED — verdict → findings/39 §39.24.**
+**Radio on JK-5 `614e4e01…`; JK-5 FIELD-RAN 2026-11-24 findings/39 §39.24 —
+GOAL FAIL but the JK-4 survival wall is FIXED (S4b y/y/jabra: Jabra survives
+3 consecutive TX, record-consistency restore works; no freezes; clean teardown;
+stable soak + cold boot; reverse guard intact). Remaining: S5 RX stays on the
+radio speaker (case-7 enabler bind never re-run for the incumbent, ch. 42
+§42.3/§42.7: `FUN_01e50398`/`FUN_01e503ca` keyed on `DAT_0000c094` inside
+`FUN_01e60e44`, fed from single struct `0x102F0`) + S4 button keying dead after
+auto-dial this run (S9b=y contradicts — repeat run needed; SPP uplink axis, not
+audio) + cross echo loops both-up. **JK-6 BUILT 2026-11-24 (§39.25, UNTESTED):
+the enabler re-run — at the mode-1 ST_DIAL restore point call
+`FUN_01e50398(1)` + `FUN_01e503ca(1)` (case-7 bind, targets S5 RX-on-speaker);
+body 258 B / cave 272 B `0x01EA7722..0x01EA7832`, oracle 0 ???, jl_sim 16/16,
+suites 0/0; JK-5 payload registered as legacy for `--show`; image
+`work/ch39_jk6.bin` `a2860e62…` = S1 + sectors `0x83000`+`0xAC000` (255 B),
+uboot equal; stage `work/ch39_jk6.sh` + card `work/ch39_jk6c.sh` (prefix-y
+matcher; keying probed at S4/S4k/S9b). **JK-6 FIELD-RAN 2026-11-24 (§39.26):
+INCONCLUSIVE — the auto-dial never landed (one-shot page vs the button's
+transient advertising window; user: "on no way I was able to get the TID-PTT
+autoconntect/page in"), so the enabler tail was never exercised in a
+Jabra-first state; no regressions (survival, keys, zero freezes, soak).
+Decisive MANUAL procedure defined (§39.26): Jabra joins first (arm fires,
+dial wasted, ST_DIAL stays armed) → power button → Menu→Paired→Connect →
+the mode-1 ST_DIAL tail runs anyway → RX-in-Jabra = tail works (next step
+JK-7 dial-retry), RX-on-speaker = tail dud (next suspects `DAT_0000c094`
+mode value + sink name/profile bytes). **§39.27 MANUAL-PROCEDURE FIELD
+2026-11-24: menu-Connect EVICTS the Jabra at the press (stock 0x4A
+all-channel walk, UI `0x01E61E22`+setter `0x01E60188` — the E9/E10/E11 wall;
+NOPs dead) ⇒ the manual path cannot test the tail; only the cave's DIRECT USP
+dial preserves the incumbent ⇒ JK-7 dial-RETRY = critical path.** JK-7 BUILT
+2026-11-25 (§39.28/29): the retry above, hand-assembled into the existing cave
+(body 272 B, cave 286 B ..`0x01EA7840`; `jkt` @`0x01EA7820`); jl_sim 21/21,
+suites 0/0; image `work/ch39_jk7.bin` `099f3150…` = S1 + sectors
+`0x83000`+`0xAC000` (266 B), uboot equal; stage `work/ch39_jk7.sh` + card
+`work/ch39_jk7c.sh` (S3 = lands ≤30 s?, S5 = RX-in-Jabra target, S8/S8b
+exhaustion+re-arm). **JK-7 FIELD-RAN 2026-11-25 (§39.30): GOAL FAIL + hard
+regression — BT-task FREEZE 3/3 when the button connects (any UI state, incl.
+2 min later); BUT the retry LANDED the dial repeatably (first ever). Freeze =
+first live run of the mode-1 tail; suspects: enablers nested in dispatcher
+context (app defers audio ops via 100 ms audio-busy poll, ch. 42 §42.3) +
+500 ms page-queue flood (~10-min backlog, matches the 2-min freeze). Must NOT
+ship; radio holds JK-7 `099f3150…`. **JK-8 BUILT + STAGED 2026-11-25
+(§39.31): 10 s × 6 retry + deferred bind — body 280 B (`work/ch39/jk8_a.S`),
+cave 294 B ..`0x01EA7848` (`jkt` @`0x01EA780C`); objdump + oracle 0 ???,
+jl_sim 23/23 (incl. tick-bind TB1–3 + T1t), suites 0/0; image
+`work/ch39_jk8.bin` `88c0c050…` = S1 + sectors `0x83000`+`0xAC000` (276 B),
+uboot equal; stage `work/ch39_jk8.sh` + card `work/ch39_jk8c.sh` (S3 lands
+≤60 s, S3d freeze check, S5 = RX-in-Jabra target — wait ~15 s post-tone,
+S8/S8b exhaustion+re-arm at 75+ s) UNTESTED — verdict → §39.32.** **JK-8
+FIELD-RAN 2026-11-26 (§39.32): ZERO freezes but the 10 s × 6 retry NEVER landed
+(S3 fail — regression vs the JK-7 flood 3/3); TMRADD has no max clamp ⇒ DENSITY
+lands the page. JK-9 BUILT + STAGED 2026-11-26 (§39.33): 2-constant revert
+(500 ms × 60 flood restored, deferred bind kept) — body 280 B (exactly 3-byte
+diff vs JK-8, `work/ch39/jk9_a.S`), cave 294 B unchanged; objdump + oracle 0 ???,
+jl_sim 23/23 (`work/ch39/jk9_sim.sh`), suites 0/0; image `work/ch39_jk9.bin`
+`a04d0d81…` = S1 + sectors `0x83000`+`0xAC000` (276 B), uboot equal; stage
+`work/ch39_jk9.sh` + card `work/ch39_jk9c.sh` (S3 lands ≤30 s, S3d freeze check =
+THE decisive probe, S5 = RX-in-Jabra target — bind within ~1 s of landing)
+UNTESTED — verdict → §39.34; radio on JK-8 `88c0c050…`.**
 
 ## 2. Firmware patching
 

@@ -913,9 +913,27 @@ for _bc_v in (0x01E17420, 0x01E07B08, 0x01E1792E, 0x01E249CE,
 BINDC_HOOK = encode_call(BINDC_HOOK_VA, BINDC_CAVE_VA)
 assert decode_call(BINDC_HOOK_VA, BINDC_HOOK) == BINDC_CAVE_VA
 
-# ---- ch. 39 B3.4 --jabra-keep (findings/39 SS39.22/SS39.23, 2026-11-21, UNTESTED) ----
-# Jabra-first two-device keep, JK-5 = CLASSIFIER-STORE hook + SPP open +
-# record-consistency restore. Rationale (SS39.18): the JK-2 tbh hook at
+# ---- ch. 39 B3.4 --jabra-keep (findings/39 SS39.50/SS39.51, 2026-11-30) ----------
+# JK-16 = ARM-MAILBOX-ONLY (CURRENT): single tbh hook 0x01E61270 + 122 B body
+# @0x01EA7722 (zero-padded to the 242 B window). Classifier/bail/stub/redirect
+# hooks RETIRED to stock (their sites stay for --show recognition; JK-15 cave
+# = legacy state). Design note in the assert block below. JK-1..JK-15 prose
+# further below = HISTORY.
+# ---- (orig) ch. 39 B3.4 --jabra-keep (findings/39 SS39.37/SS39.39, 2026-11-27) ----
+# JK-11 = JK-10 + CONDITIONAL is_1t2 BAIL BYPASS (28 B stub @0x01EA959C, hook
+# @0x01E17A2A): the field-proven root cause of the JK-10 zero-churn (§39.38/39) is
+# the cmd-1 bail silently dropping the dial while the Jabra link is up (§37.16).
+# Jabra-first two-device keep, JK-10 = TBH-STORE ARM HOOK (one-shot button dial
+# at connect-complete) + CLASSIFIER-STORE TAIL HOOK (SPP open +
+# record-consistency restore + DEFERRED case-7 ENABLER via ONE timer tick)
+# (hand-assembled dual-entry cave, SS39.37). NOTE (JK-10): the arm at mode==3
+# described below MOVED to jkb (tbh hook 0x01E61270; @0x01EA77B0 since
+# INCOMING bonded auto-joins never classify (SS39.35) and the 500 ms retry
+# FLOOD churns but never lands (D4-2, SS39.36); the classifier cave is now the
+# TAIL only (mode==1: SPP open + restore + ST_BIND + one TMRADD tick); the
+# retry countdown is GONE (jkt binds audio once, no re-post).
+# Original JK-3..JK-9 rationale: Rationale (SS39.18): the
+# JK-2 tbh hook at
 # 0x01E61270 never armed in the field (the routing byte read at BT-task loop
 # events 6/7 is stale for this purpose - no button dial observed, and the
 # 0xF0 re-arm branch is loop-capable).
@@ -929,14 +947,28 @@ assert decode_call(BINDC_HOOK_VA, BINDC_HOOK) == BINDC_CAVE_VA
 #   conn record inuse (bit 0x20 of byte 0x1A5CA XOR 0x1A5E6) && the sole
 #   record's BD_ADDR != BTN (reverse guard, SS39.20 - button-first is stock
 #   passthrough, never re-dial a connected device):
-#     save _DAT_00010372 -> RAM 0x1C014, CAPTURE the sole record's Jabra
-#     BD_ADDR rec+0..5 -> RAM 0x1C020 (u32) + 0x1C024 (u16) (JK-5),
-#     state := 0x4A4B0001 (ST_DIAL),
+#     CAPTURE the sole record's Jabra BD_ADDR rec+0..5 -> RAM 0x1C020/0x1C024
+#     (two u32 stores; the rec+4 store also lands the Jabra handle at
+#     0x1C026 - the old 0x1C014 sv cell is unused since JK-7),
+#     state := 0x4A4B3C01 (ST_DIAL | 60 attempts packed in byte 1),
 #     stage BTN 6F:E5:E7:FB:12:4F @0x1C018/0x1C01C, post USP(1,6,BTN)
 #     DIRECT to dispatcher 0x01E1792E (NEVER the dial wrapper 0x01E600B4 -
 #     its 0x4A preamble kills the incumbent SPP, SS37.16). With conn-num=2
 #     and one active link the is_1t2 bail is FALSE -> the dial proceeds
-#     (SS39.14; NO NOPs anywhere).
+#     (SS39.14; NO NOPs anywhere). RETRY (SS39.28/33): the dial is SHARED
+#     with a 500 ms TMRADD tick - TMRADD 0x01E249CE(0, jkt, 500),
+#     callback jkt @0x01EA780C (dedicated entry, never aliases a mode);
+#     while state==ST_DIAL each tick decrements the packed attempts and
+#     re-posts the dial (30 s window catches the button's transient
+#     advertising window); exhausted -> state := 0 RE-ARMABLE (fixes the
+#     stuck-ST_DIAL that killed the zero-build option b, SS39.28). JK-8
+#     spaced the ticks to 10 000 ms x 6 to dodge the JK-7 freeze - the
+#     field then NEVER landed the dial (SS39.32: the arm path is byte-
+#     identical to JK-7 except the constants; the TMRADD thunk has no max
+#     clamp - the app posts 80 000 ms @0x01E85174 - so DENSITY itself is
+#     what lands the page: queued/overlapping pages give continuous
+#     coverage). JK-9 = the JK-7-proven 500 ms x 60 flood RESTORED,
+#     keeping ONLY the JK-8 deferred-bind fix (the prime freeze suspect).
 #   mode==1 (SPP/button classification) && state==ST_DIAL:
 #     open the SPP session FUN_01e1782C(0x1C018, 0, 0x1101) (stock event-3
 #     replay - the raw cmd-1 dial brings ACL only, no rfcomm ch-2 session,
@@ -946,33 +978,151 @@ assert decode_call(BINDC_HOOK_VA, BINDC_HOOK) == BINDC_CAVE_VA
 #     [0x1C024] (JK-5: the 0x3e sink FUN_01e5af40 rewrote the WHOLE record
 #     to the button on connect-complete - handle-only restore left
 #     BTN-addr + Jabra-handle INCONSISTENT and the stock single-audio
-#     policy tore the Jabra after the first TX, SS39.22),
-#     state := 0x4A4B0002 (ST_DONE, TERMINAL - one-shot per boot).
-# The classifier runs once per radio-originated connect and the state is
-# terminal -> a re-dial loop is structurally impossible (no tbh hook, no
-# 0xF0 handling). KNOWN GAP: no teardown repair if the button drops after
-# ST_DONE (echo-latch risk, SS30.14.25) - recorded on the field card.
-# Body = compiled C (work/ch39/jk5_c.c; clang --target=pi32v2-unknown-unknown
-# -mcpu=r3 -Oz -mllvm -pi32v2-large-program; linked at 0x01EA7730, symbol
-# jkc, zero relocations; llvm-objdump -d jk5_c.elf order-verified; upstream
-# pi32v2-isa oracle decode of the full cave stream clean; jl_sim 14/14 PASS
-# 2026-11-21: T1/T7 arm+dial+addr-capture (slot0/slot1 inuse), T1b/T1c
-# guards, T1d/T1e reverse guard, T2 full-run SPP-open+handle+addr restore,
-# T2b SPP args, T3/T4 passthrough, T5/T6 one-shot terminal, T8/T9 store-only).
+#     policy tore the Jabra after the first TX, SS39.22; field SS39.24:
+#     S4b y/y/"jabra all the time" = survival FIXED),
+#     THEN arm the DEFERRED case-7 audio bind (JK-8 design kept in JK-9,
+#     SS39.30/31/33): state
+#     byte0 := 3 (ST_BIND). JK-7 called the enabler pair FUN_01e50398(1) +
+#     FUN_01e503ca(1) DIRECTLY here - inside the btstack dispatcher
+#     (name-result) context - and the field FROZE the BT task 3/3
+#     (SS39.30; the app itself never touches the audio path from this
+#     context, it defers via timers, ch. 42 SS42.3). The tick now runs the
+#     bind at TOP-LEVEL timer context instead: mic enable FUN_01e50398(1)
+#     (path 0x20, mirror DAT_0000b476) + speaker enable FUN_01e503ca(1)
+#     (path 0, mirror DAT_0000b477) = the stock mode-5/6 re-run for the
+#     incumbent (field SS39.24: S5 n = RX stayed on the radio speaker
+#     because the second device never gets its own enable pair), THEN state
+#     byte0 := 2 (ST_DONE, TERMINAL - bit0 clear stops the tick).
+# The tick dispatches on state byte0: 1 = dial-retry, 3 = bind-then-DONE,
+# 0/2/other = stop (no re-post). The 30 s window self-closes. KNOWN GAP: no
+# teardown repair if the button drops after ST_DONE (echo-latch risk,
+# SS30.14.25) - recorded on the field card.
+# Body = HAND-ASSEMBLED pi32v2 asm (work/ch39/jk9_a.S; upstream oracle
+# assembler pi32v2isa as + ld -Ttext=0x01EA7730; zero relocations;
+# llvm-objdump order-verified; upstream pi32v2-isa oracle decode of the
+# full cave stream clean; jl_sim 23/23 PASS 2026-11-26: T1/T1t
+# (r1=jkt 0x01EA780C, r2=500 at the TMRADD entry)/T1b-e arm+guards,
+# T2 tail -> ST_BIND, T2b SPP args, TB1/TB2 tick-bind enabler args r0=1,
+# TB3 tick-bind full-run -> ST_DONE byte, T3/T4/T4b mode-1 passthroughs
+# (idle/DONE/ST_BIND double gate), T5/T6/T7/T8/T9, TT1 tick 60->59 + USP
+# re-post, TT2/TT3 DONE/idle stop, TT4 exhaust -> state:=0). The 6 B
+# absolute-call form (80 ff imm32) was REJECTED - vendor-never-emitted +
+# sim/hardware semantics unproven (SS39.28); all calls use the proven
+# rX = imm32 + call rX pair.
 # Cave preamble 14 B @0x01EA7722: push {rets,r9-r4} (79 04 INCLUDES rets -
 # pairs with the classifier epilogue 59 04 = {pc,r9-r4}=[sp++]), r5 = r0
 # (classifier's live base), r0 = r1 (mode arg), call body, r0 = r5
 # (classifier expects r0 preserved across the store), return. RAM statics:
-# state u32 @0x1C010 (0x4A4B0001 dial / 0x4A4B0002 done), saved handle u16
-# @0x1C014, BTN addr scratch @0x1C018..1D, saved Jabra addr @0x1C020..25.
-# Cave 252 B
-# @0x01EA7722..0x01EA781E (free run ends 0x01EA7849).
+# state u32 @0x1C010 (0 idle / 0x4A4B0001 ST_DIAL / 0x4A4B0004 ST_LANDED
+# (JK-13 detector) / 0x4A4B0002 ST_DONE / 0x4A4B0003 ST_BIND unused in
+# @0x1C018..1D, saved
+# Jabra addr @0x1C020..25, saved handle u16 @0x1C026, retry counter u32
+# @0x1C028 (JK-13), 0x1C014 unused. JK-13 tail = store + flip ONLY.
+# Cave 294 B
+# @0x01EA7722..0x01EA7848 (free run ends 0x01EA7849).
 JK_HOOK_VA = 0x01E7EC98
 JK_CLS_STORE = bytes.fromhex("52ee541d")            # b[r5+212] = r1 (stock)
 JK_CAVE_VA = 0x01EA7722
 JK_BODY_VA = 0x01EA7730
 JK_PRE = bytes.fromhex("79040516101680ea020050165904")
 JK_BODY_BYTES = bytes.fromhex(
+    "7404c4ff10c001004160915ac0ffcaa501000a4050ee0c312b1953e84428c1ffb8a5010052e8022a423c911c1260c3ff6fe5e7fb83e806201a6243e0124f83e801201491c0ff"
+    "f1a501005a2f8a407a258a417a278a427a3b8a4342328a44522f8a45c2ff01004b4ac2604020c1ffd477ea0142e0b80bc3ffce49e201c3000493c2ff01004b4a82e80e10c0ff"
+    "caa501000a4050ee0c3152e8062853e80428c3ff2c78ea01c300c6ff90b3000050ee640d54047404c4ff10c001004160c2ff01004b4a82e82110c1ff28c0010010604221801c"
+    "906080f80528c3ff2c78ea01c300049340214126c2fff1a50100c3ff2e79e101c3004020c1ffd477ea0142e0b80bc3ffce49e201c3005404c0fff1a5010042208a408a418a42"
+    "8a438a448a45c2ff02004b4ac2608000"
+)
+
+JK_CAVE_BYTES = JK_BODY_BYTES + b"\x00" * (296 - len(JK_BODY_BYTES))
+assert len(JK_PRE) == 14
+assert len(JK_BODY_BYTES) == 296
+assert len(JK_CAVE_BYTES) == 296
+# JK-17 (findings/39 SS39.54/55): ARM-MAILBOX + TIMER-WAKE cave @0x01EA7722.
+# Keeps the JK-16 core (field GOLD SS39.53: armed mailbox 0x1A5F1 + dispatcher
+# wake => the vendor fold-dial LANDS the button WITH the Jabra ACL up; bind
+# stays NATIVE on the first device) and adds the two missing pieces:
+# (1) WAKE - while state==ST_ARMED a 3 s TMRADD tick 0x01E249CE(0,jkt,3000)
+# posts USP(1,6,0x1A5F1) from timer context = process-now churn (executor
+# 0x01E16F60; freeze-SAFE - 60 ticks zero freezes on JK-13) that generates
+# controller activity -> wakes the btstack task (dispatcher 0x01E21AF8) ->
+# event-0 epilogue 0x01E2232E folds the mailbox -> DEFERRED cmd-1 dial
+# (consumer 0x01E21E54 -> dial starter 0x01E2193A) LANDS. Spontaneous event-0
+# recurrence is DEAD (SS39.53: 0/10 boots) - the tick IS the wake.
+# (2) CLEAR-ON-SUCCESS - at a connect-complete tbh fire while ST_ARMED with
+# BOTH conn records inuse (button landed): zero the mailbox + state :=
+# ST_DONE 0x4A4B0002 terminal -> the JK-16 menu-Connect hijack window CLOSES
+# and VM-last stays clean. Cap: 20 ticks (~60 s) then clear + ST_DONE (give
+# up; also covers the sole==BTN edge). is_1t2 0x01E1787C = (h[0x1A662]&7 ==
+# conn_num cfg bits4-5): conn_num=2 + one Jabra link -> FALSE -> every gate
+# on the fold chain OPEN. Arm guards unchanged from JK-16: state==0 &&
+# exactly-one record inuse (XOR b[0x1A5CA]^b[0x1A5E6] bit 0x20) && sole !=
+# BTN (button-first boot never arms). Passthrough = stock tbh load
+# (r6 = 0xB390; r0 = b[r6+212]). Body 296 B EXACT (work/ch39/jk17_a.S;
+# jkb@0x01EA7722 / jkt@0x01EA77D4 / clmbx@0x01EA782C; fills the free run
+# 0x01EA7722..0x01EA7849, zero pad 0). tbh hook unchanged 82ea5732.
+# jl_sim: work/ch39/jk17_sim.sh. UNTESTED -> SS39.56.
+assert JK_BODY_BYTES[:10] == bytes.fromhex("7404c4ff10c001004160")  # push+base+ld
+assert bytes.fromhex("f1a50100") in JK_BODY_BYTES        # r0 = 0x0001A5F1 mailbox imm
+assert bytes.fromhex("01004b4a") in JK_BODY_BYTES        # ST_ARMED imm
+assert bytes.fromhex("02004b4a") in JK_BODY_BYTES        # ST_DONE imm
+assert bytes.fromhex("2e79e101") in JK_BODY_BYTES        # USP VA (tick wake shot)
+assert bytes.fromhex("ce49e201") in JK_BODY_BYTES        # TMRADD VA (start+re-arm)
+assert bytes.fromhex("d477ea01") in JK_BODY_BYTES        # rX = jkt (0x01EA77D4)
+assert bytes.fromhex("90b30000") in JK_BODY_BYTES        # r6 = 0x0000B390 (tbh base)
+assert bytes.fromhex("50ee640d") in JK_BODY_BYTES        # stock tbh routing load replicated
+assert bytes.fromhex("124f") in JK_BODY_BYTES            # BTN tail imm (r3 = 0x4F12 chk)
+assert bytes.fromhex("05004b4a") not in JK_BODY_BYTES    # ST_WAIT_BTN gone (no jkr)
+assert bytes.fromhex("02e109e0") not in JK_BODY_BYTES    # dial-site replay gone
+assert bytes.fromhex("04004b4a") not in JK_BODY_BYTES    # ST_LANDED gone
+assert bytes.fromhex("5677ea01") not in JK_BODY_BYTES    # old JK-13 jkt VA gone
+assert bytes.fromhex("2c78e101") not in JK_BODY_BYTES    # SPP open still ABSENT
+assert JK_CAVE_VA + len(JK_CAVE_BYTES) <= 0x01EA784A     # end of the free run
+JK_HOOK = encode_call(JK_HOOK_VA, JK_CAVE_VA)
+assert decode_call(JK_HOOK_VA, JK_HOOK) == JK_CAVE_VA
+# JK-10 (findings/39 SS39.36/37): arm MOVED to the connect-complete tbh site
+# (incoming auto-joins never classify, SS39.35). jkb = entry_b inside the
+# same cave; R3-R8 prove this hook site safe at every connect-complete.
+JK_TBH_HOOK_VA = 0x01E61270
+JK_TBH_HOOK_CTX = bytes.fromhex("50ee640d")   # r0 = b[r6+212] (u)
+JK_TBH_CAVE_VA = 0x01EA7722                   # jkb (work/ch39/jk16_a.S)
+JK_TBH_HOOK = encode_call(JK_TBH_HOOK_VA, JK_TBH_CAVE_VA)
+assert decode_call(JK_TBH_HOOK_VA, JK_TBH_HOOK) == JK_TBH_CAVE_VA
+# JK-15 (findings/39 SS39.48): boot-dial redirect hook. Stock reconnect dial
+# insn `r2 = r14 + 0x9` (r14 = 0x1A4C0 -> record 0x1A4C9) @0x01E19EEC becomes
+# a goto32 into jkr; resume 0x01E19EF0 (`40 21` r0=1, untouched). jkr replays
+# the insn on pass-through, so stock reconnect behavior is intact unless the
+# FIRST dial fires while state==0 (then it targets the BTN buffer instead).
+JK_REDIR_VA = 0x01E19EEC
+JK_REDIR_STOCK = bytes.fromhex("02e109e0")      # r2 = r14 + 0x9 (4 B)
+JK_JKR_VA = 0x01EA775C                          # jkr (work/ch39/jk15_a.S)
+JK_REDIR_HOOK = encode_goto32(JK_REDIR_VA, JK_JKR_VA)
+assert decode_goto32(JK_REDIR_VA, JK_REDIR_HOOK) == JK_JKR_VA
+assert JK_REDIR_HOOK == bytes.fromhex("c4ea366c")
+# JK-11 (findings/39 SS39.39): CONDITIONAL is_1t2 bail bypass. The bail
+# `80 f8 cb 00` @0x01E17A2A (if (r0 != 0) goto 0x01E17BC4) silently drops
+# EVERY cmd-1 dial while a link is up (SS37.16 field proof: v3b never
+# re-dialed; v4 global NOP fired but crashed the series, SS37.17). JK-11
+# replaces the bail with a goto32 into a 28 B stub at the verified-ALLZERO
+# window 0x01EA959C (cross-version v44/v45/v50 + zero inbound pointers).
+# The stub forwards to the stock post path 0x01E17A2E only when r0 == 0
+# (is_1t2 false — stock pass) or state 0x1C010 == 0x4A4B0001 ST_DIAL (our
+# one-shot window); otherwise it replicates the stock drop 0x01E17BC4.
+JK_BAIL_VA = 0x01E17A2A
+JK_BAIL_STOCK = bytes.fromhex("80f8cb00")        # if (r0 != 0) goto drop
+JK_STUB_VA = 0x01EA959C
+JK_STUB_BYTES = bytes.fromhex(
+    "0049c1ff10c001001160c2ff01004b4a82e80210fbea3d72fbea0673")
+assert len(JK_STUB_BYTES) == 28
+assert JK_STUB_BYTES == bytes.fromhex("0049c1ff10c001001160c2ff01004b4a82e80210fbea3d72fbea0673")                   # work/ch39/jk11_stub.bin
+assert JK_STUB_VA + len(JK_STUB_BYTES) <= 0x01EA95D1   # 53 B verified window
+JK_BAIL_HOOK = encode_goto32(JK_BAIL_VA, JK_STUB_VA)
+assert JK_BAIL_HOOK == bytes.fromhex("c4eab78d")
+assert decode_goto32(JK_BAIL_VA, JK_BAIL_HOOK) == JK_STUB_VA
+
+# Legacy recognition (findings/39 SS39.23/SS39.24): the JK-5 252 B cave payload
+# (14 B preamble + 238 B body) lived at 0x01EA7722 on flashed images (the radio
+# may still carry it) - recognised inside the wider JK-6 window by _jk_reg.
+JK5_LEGACY_CAVE_BYTES = JK_PRE + bytes.fromhex(
     "7404c4ff10c001004160c2ff64b40000a84080f802061144540480f8fd03c0ff01004b4a"
     "80e8f811c0ff18c00100c3ff2c78e101412042e00111c3004862c1ff7203010098604064"
     "c1fff10201009060486a9862c0fff23f494a401cc0605404c0ffcaa50100094050ee0c21"
@@ -980,20 +1130,74 @@ JK_BODY_BYTES = bytes.fromhex(
     "010032ea200031161260c3ff6fe5e7fb83e805200a6043e0124f03e8b521c2ff72030100"
     "2a60ca621160c1640860c86ac0fff13f494a401cc060c0ff5f25e6fb401cc06240e0124f"
     "c866c2ff18c00100c3ff2e79e10140214126c3005404")
-JK_CAVE_BYTES = JK_PRE + JK_BODY_BYTES
-assert len(JK_PRE) == 14
-assert len(JK_BODY_BYTES) == 238
-assert len(JK_CAVE_BYTES) == 252
-assert decode_call(JK_CAVE_VA + 6, JK_CAVE_BYTES[6:10]) == JK_BODY_VA
-assert bytes.fromhex("124f") in JK_BODY_BYTES        # BTN addr tail 12:4F (u16 imm;
-                                                     # the u32 half is built as
-                                                     # imm+0x1C010 - jl_sim T1 proves
-                                                     # full 6F:E5:E7:FB:12:4F @0x1C018)
-assert bytes.fromhex("2e79e101") in JK_BODY_BYTES    # USP dispatcher VA
-assert bytes.fromhex("2c78e101") in JK_BODY_BYTES    # SPP session API FUN_01e1782C VA
-assert JK_CAVE_VA + len(JK_CAVE_BYTES) <= 0x01EA7849   # inside the cave run
-JK_HOOK = encode_call(JK_HOOK_VA, JK_CAVE_VA)
-assert decode_call(JK_HOOK_VA, JK_HOOK) == JK_CAVE_VA
+assert len(JK5_LEGACY_CAVE_BYTES) == 252
+
+
+# Legacy recognition (findings/39 SS39.25/SS39.26): the JK-6 272 B cave payload
+# (14 B preamble + 258 B compiled-C body) is on the currently-flashed radio -
+# recognised inside the wider JK-7 window by _jk_reg.
+JK6_LEGACY_CAVE_BYTES = JK_PRE + bytes.fromhex(
+    "7404c4ff10c001004160c2ff64b40000a84080f80206114e540480f8fd03c0ff01004b4a"
+    "80e8f811c0ff18c00100c3ff2c78e101412042e00111c3004862c1ff7203010098604064"
+    "c1fff10201009060486a9862c1ff9803e5014021c100c1ffca03e5014021c100c0fff23f"
+    "494a401cc0605404c0ffcaa50100094050ee0c21291951e8c9290a40c1ffbca50100c0ff"
+    "d8a5010032ea20001016c3ffb8a50100c1ffd4a5010032ea200031161260c3ff6fe5e7fb"
+    "83e805200a6043e0124f03e8ab21c2ff720301002a60ca621160c1640860c86ac0fff13f"
+    "494a401cc060c0ff5f25e6fb401cc06240e0124fc866c2ff18c00100c3ff2e79e1014021"
+    "4126c3005404")
+assert len(JK6_LEGACY_CAVE_BYTES) == 272
+
+
+# Legacy recognition (findings/39 SS39.28/SS39.30): the JK-7 286 B cave payload
+# (14 B preamble + 272 B hand-asm body) is on the currently-flashed radio -
+# recognised inside the wider JK-9 window by _jk_reg.
+JK7_LEGACY_CAVE_BYTES = JK_PRE + bytes.fromhex(
+    "7404c4ff10c001004160c2ff64b40000a84000f8290680f8260251e82400c0ff18c00100412042e00111c3ff2c78e101c300486bc1ff7203010098604064c1fff10201009060486a"
+    "98624021c1ff9803e501c1004021c1ffca03e501c100c0ff02004b4ac0605404f15ec0ffcaa50100094050ee0c21291951e8f529c5ffb8a501000a4052e8022a463cd51d5160c2ff"
+    "6fe5e7fb82e80610596242e0124f82e80110f7815160c1645161c165c1ff013c4b4ac160c1ff6fe5e7fbc16241e0124fc966018154041004c2ff18c0010040214126c3ff2e79e101"
+    "c300c1ff2078ea01402042e0f401c3ffce49e201c30000041004c0ff10c001000160014751e8050a094101ea030040ea000000048941e79b")
+assert len(JK7_LEGACY_CAVE_BYTES) == 286
+
+
+# Legacy recognition (findings/39 SS39.31/SS39.32): the JK-8 294 B cave payload
+# (14 B preamble + 280 B hand-asm body, 10 s x 6 retry) is on the
+# currently-flashed radio - recognised inside the wider JK-9 window by
+# _jk_reg. SAME LENGTH as the JK-9 cave: recognition is by CONTENT.
+JK8_LEGACY_CAVE_BYTES = JK_PRE + bytes.fromhex(
+    "7404c4ff10c001004160c2ff64b40000a84000f81f0680f81c0251e81a0051e8180ac0ff18c00100412042e00111c3ff2c78e101c300486bc1ff7203010098604064c1fff10201009060486a98624023"
+    "c8405404f15ec0ffcaa50100094050ee0c21291951e8f529c5ffb8a501000a4052e8022a463cd51d5160c2ff6fe5e7fb82e80610596242e0124f82e80110f7815160c1645161c165c1ff01064b4ac160"
+    "c1ff6fe5e7fbc16241e0124fc966018154041004c2ff18c0010040214126c3ff2e79e101c300c1ff0c78ea01402042e01027c3ffce49e201c30000047404c4ff10c00100416051e8140051e80d084021"
+    "c1ff9803e501c1004021c1ffca03e501c1004022c8405404494101ea030040ea00405404c941e78d")
+assert len(JK8_LEGACY_CAVE_BYTES) == 294
+# ch. 39 JK-9 legacy recognition (findings/39 SS39.33/SS39.34): the 294 B
+# JK-9 cave (14 B preamble + 280 B body, 500 ms x 60 flood) was flashed
+# (work/ch39_jk9.bin a04d0d81...). SAME LENGTH as the JK-8 cave: recognition
+# is by CONTENT.
+JK9_LEGACY_CAVE_BYTES = JK_PRE + bytes.fromhex(
+    "7404c4ff10c001004160c2ff64b40000a84000f81f0680f81c0251e81a0051e8180ac0ff18c00100412042e00111c3ff2c78e101c300486bc1ff7203010098604064c1fff10201009060486a98624023"
+    "c8405404f15ec0ffcaa50100094050ee0c21291951e8f529c5ffb8a501000a4052e8022a463cd51d5160c2ff6fe5e7fb82e80610596242e0124f82e80110f7815160c1645161c165c1ff013c4b4ac160"
+    "c1ff6fe5e7fbc16241e0124fc966018154041004c2ff18c0010040214126c3ff2e79e101c300c1ff0c78ea01402042e0f401c3ffce49e201c30000047404c4ff10c00100416051e8140051e80d084021"
+    "c1ff9803e501c1004021c1ffca03e501c1004022c8405404494101ea030040ea00405404c941e78d")
+assert len(JK9_LEGACY_CAVE_BYTES) == 294
+# ch. 39 JK-15 legacy recognition (findings/39 SS39.48/SS39.50): the 242 B
+# JK-15 cave (14 B preamble + 228 B body, boot-dial redirect + mirror
+# dial) was flashed (work/ch39_jk15.bin abb18236...). Recognised inside
+# the 242 B window by _jk_reg; recognition is by CONTENT.
+JK15_LEGACY_CAVE_BYTES = JK_PRE + bytes.fromhex(
+    "7404c2ff64b40000a840c4ff10c001004160c2ff01004b4a82e80710422382e80400c0ff02004b4ac0605404c2ff10c0010021608149c0ff05004b4aa060c2ff18c00100fbea"
+    "bc9302e109e0fbeab8937404c4ff10c001004160c2ff05004b4a82e83a10c0ffcaa501000a4050ee0c312b1953e83128c1ffb8a5010052e8022a423c911c1260c3ff6fe5e7fb"
+    "83e824201a6243e0124f83e81f20c1ffc9a401001a405b2f83e80b2041e0ce1a1a40532f83e80520c0ff02004b4ac060048dc0ff01004b4ac060c2ffc9a4010040214126c3ff"
+    "2e79e101c300c6ff90b3000050ee640d5404")
+assert len(JK15_LEGACY_CAVE_BYTES) == 242
+# ch. 39 JK-16 legacy recognition (findings/39 SS39.52/SS39.53): the 122 B
+# arm-mailbox-only body was flashed (work/ch39_jk16.bin eedbe862..., FIELD-
+# FAILED goal miss #13). Recognised inside the 296 B window by _jk_reg + the
+# teach loops; recognition is by CONTENT.
+JK16_LEGACY_CAVE_BYTES = bytes.fromhex(
+    "7404c4ff10c001004160422082e82f10c0ffcaa501000a4050ee0c312b1953e82628c1ffb8a5010052e8022a423c911c1260c3ff6fe5e7fb83e806201a6243e0124f83e80120"
+    "0493c0fff1a501005a2f8a407a258a417a278a427a3b8a4342328a44522f8a45c2ff01004b4ac260c6ff90b3000050ee640d5404"
+)
+assert len(JK16_LEGACY_CAVE_BYTES) == 122
 
 
 def _pf_body7_h2():
@@ -3178,33 +3382,44 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
         "ctx_variant": _ctx_variant_fn(BINDC_DIAL_HOOK_VA,
                                        BINDC_DIAL_HOOK_VA, BINDC_DIAL_STOCK),
     }
-    # ---- ch. 39 B3.4 --jabra-keep (findings/39 SS39.19, UNTESTED) --------
+    # ---- ch. 39 B3.4 --jabra-keep (findings/39 SS39.36/37, UNTESTED) -----
     patches["jkhook"] = {
-        "desc": "classifier routing-byte store 0x01E7EC98 -> --jabra-keep cave"
-                if jabra_keep else "classifier routing-byte store (stock)",
+        "desc": "classifier routing-byte store 0x01E7EC98 (stock; JK-16 needs "
+                "no classifier hook)",
         "va": JK_HOOK_VA,
-        "new": JK_HOOK if jabra_keep else JK_CLS_STORE,
+        "new": JK_CLS_STORE,
         "states": {"stock": JK_CLS_STORE, "jabrakeep": JK_HOOK},
         "labels": {"stock": "stock: b[r5+212] = r1 (classifier store)",
-                   "jabrakeep": "ch. 39 --jabra-keep classifier hook"},
-        "target": "jabrakeep" if jabra_keep else "stock",
+                   "jabrakeep": "ch. 39 --jabra-keep JK-3..JK-15 classifier "
+                                "hook (retired in JK-16)"},
+        "target": "stock",
         "ctx_va": JK_HOOK_VA,
         "ctx_base": JK_CLS_STORE,
         "ctx_variant": _ctx_variant_fn(JK_HOOK_VA, JK_HOOK_VA,
                                        JK_CLS_STORE),
     }
     patches["jkcave"] = {
-        "desc": "code cave 0x01EA7722 --jabra-keep dial-and-restore machine"
+        "desc": "code cave 0x01EA7722 --jabra-keep JK-17 timer-wake body"
                 if jabra_keep else "code cave 0x01EA7722 (free)",
         "va": JK_CAVE_VA,
         "new": JK_CAVE_BYTES if jabra_keep else b"\x00" * len(JK_CAVE_BYTES),
         "states": {"native": b"\x00" * len(JK_CAVE_BYTES),
                    "jabrakeep": JK_CAVE_BYTES,
-                   "bindc": BINDC_CAVE_BYTES[:len(JK_CAVE_BYTES)],
+                   "jk15legacy": JK15_LEGACY_CAVE_BYTES.ljust(
+                       len(JK_CAVE_BYTES), b"\x00"),
+                   "jk16legacy": JK16_LEGACY_CAVE_BYTES.ljust(
+                       len(JK_CAVE_BYTES), b"\x00"),
+                   "bindc": BINDC_CAVE_BYTES[:len(JK_CAVE_BYTES)].ljust(
+                       len(JK_CAVE_BYTES), b"\x00"),
                    "gateclose": GATE_CAVE2_IMG + b"\x00" * (
                        len(JK_CAVE_BYTES) - len(GATE_CAVE2_IMG))},
         "labels": {"native": "erased (all zero)",
-                   "jabrakeep": "ch. 39 --jabra-keep cave (252 B)",
+                   "jabrakeep": "ch. 39 --jabra-keep JK-17 timer-wake cave "
+                                "(296 B body)",
+                   "jk15legacy": "ch. 39 --jabra-keep JK-15 boot-dial-redirect "
+                                "cave (superseded)",
+                   "jk16legacy": "ch. 39 --jabra-keep JK-16 arm-mailbox cave "
+                                "(superseded)",
                    "bindc": "ch. 37 --bind-c cave occupies this window "
                             "(mutually exclusive)",
                    "gateclose": "ch. 27 gate-close stubs occupy this window "
@@ -3214,6 +3429,76 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
         "ctx_base": b"\x00" * len(JK_CAVE_BYTES),
         "ctx_variant": _ctx_variant_fn(JK_CAVE_VA, JK_CAVE_VA,
                                        b"\x00" * len(JK_CAVE_BYTES)),
+    }
+    patches["jktbh"] = {
+        "desc": "connect-complete tbh hook 0x01E61270 -> --jabra-keep arm "
+                "entry jkb (JK-17)" if jabra_keep else
+                "connect-complete tbh hook 0x01E61270 (stock routing load)",
+        "va": JK_TBH_HOOK_VA,
+        "new": JK_TBH_HOOK if jabra_keep else JK_TBH_HOOK_CTX,
+        "states": {"stock": JK_TBH_HOOK_CTX, "jktbh": JK_TBH_HOOK,
+                   "jktbh15": bytes.fromhex("82ea8632"),
+                   "incmode3": INCHFP_HOOK, "bindc": BINDC_HOOK},
+        "labels": {"stock": "stock: r0 = b[r6+212] (routing byte load)",
+                   "jktbh": "ch. 39 --jabra-keep JK-16 arm hook (jkb)",
+                   "jktbh15": "ch. 39 --jabra-keep JK-15 hook (superseded)",
+                   "incmode3": "R3/R4 hook at this site (mutually exclusive)",
+                   "bindc": "ch. 37 --bind-c hook at this site "
+                            "(mutually exclusive)"},
+        "target": "jktbh" if jabra_keep else "stock",
+        "ctx_va": JK_TBH_HOOK_VA,
+        "ctx_base": JK_TBH_HOOK_CTX,
+        "ctx_variant": _ctx_variant_fn(JK_TBH_HOOK_VA, JK_TBH_HOOK_VA,
+                                       JK_TBH_HOOK_CTX),
+    }
+    # ---- ch. 39 JK-11 --jabra-keep bail stub (findings/39 SS39.39) --------
+    patches["jkbail"] = {
+        "desc": "is_1t2 dial bail 0x01E17A2A (stock; JK-11 bypass retired "
+                "in JK-16)",
+        "va": JK_BAIL_VA,
+        "new": JK_BAIL_STOCK,
+        "states": {"stock": JK_BAIL_STOCK, "jkbail": JK_BAIL_HOOK,
+                   "inchfpbail": b"\x00" * 4},
+        "labels": {"stock": "stock: if (is_1t2_connection) goto drop",
+                   "jkbail": "ch. 39 --jabra-keep JK-11 conditional bail stub "
+                                 "(retired in JK-16)",
+                   "inchfpbail": "R4/ch.37 v4 global bail NOP "
+                                 "(mutually exclusive)"},
+        "target": "stock",
+        "ctx_va": JK_BAIL_VA,
+        "ctx_base": JK_BAIL_STOCK,
+        "ctx_variant": _ctx_variant_fn(JK_BAIL_VA, JK_BAIL_VA, JK_BAIL_STOCK),
+    }
+    patches["jkstub"] = {
+        "desc": "code cave 0x01EA959C (free; JK-11 stub retired in JK-16)",
+        "va": JK_STUB_VA,
+        "new": b"\x00" * len(JK_STUB_BYTES),
+        "states": {"stock": b"\x00" * len(JK_STUB_BYTES),
+                   "jkstub": JK_STUB_BYTES},
+        "labels": {"stock": "stock: erased-all-zero verified window",
+                   "jkstub": "ch. 39 --jabra-keep JK-11 stub (28 B) "
+                              "(retired in JK-16)"},
+        "target": "stock",
+        "ctx_va": JK_STUB_VA,
+        "ctx_base": b"\x00" * len(JK_STUB_BYTES),
+        "ctx_variant": _ctx_variant_fn(JK_STUB_VA, JK_STUB_VA,
+                                       b"\x00" * len(JK_STUB_BYTES)),
+    }
+    # ---- ch. 39 JK-15 boot-dial redirect (findings/39 SS39.48) ------------
+    patches["jkredir"] = {
+        "desc": "stock reconnect dial 0x01E19EEC (r2 = r14 + 0x9; JK-15 "
+                "redirect retired in JK-16)",
+        "va": JK_REDIR_VA,
+        "new": JK_REDIR_STOCK,
+        "states": {"stock": JK_REDIR_STOCK, "jkredir": JK_REDIR_HOOK},
+        "labels": {"stock": "stock: r2 = r14 + 0x9 (reconnect record)",
+                   "jkredir": "ch. 39 --jabra-keep JK-15 boot-dial redirect "
+                              "(superseded)"},
+        "target": "stock",
+        "ctx_va": JK_REDIR_VA,
+        "ctx_base": JK_REDIR_STOCK,
+        "ctx_variant": _ctx_variant_fn(JK_REDIR_VA, JK_REDIR_VA,
+                                       JK_REDIR_STOCK),
     }
     # Recognition only (static): teach the families sharing the cave run
     # about the bindc blob (all mutually exclusive via CLI).
@@ -3255,18 +3540,22 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
         JK_CAVE_BYTES + b"\x00" * (_bc_w - len(JK_CAVE_BYTES))
     patches["bindccave"]["labels"]["jabrakeep"] = (
         "ch. 39 --jabra-keep cave occupies this window (mutually exclusive)")
-    patches["bindchook"]["states"]["jabrakeep"] = INCHRDL_HOOK_CTX
+    patches["bindchook"]["states"]["jabrakeep"] = JK_TBH_HOOK
     patches["bindchook"]["labels"]["jabrakeep"] = (
-        "stock: ch. 39 --jabra-keep JK-5 hooks the classifier store "
-        "0x01E7EC98 instead (this tbh site untouched)")
-    patches["inchrdl"]["states"]["jabrakeep"] = INCHRDL_HOOK_CTX
+        "ch. 39 --jabra-keep JK-10 arm hook at this site "
+        "(mutually exclusive)")
+    patches["inchrdl"]["states"]["jabrakeep"] = JK_TBH_HOOK
     patches["inchrdl"]["labels"]["jabrakeep"] = (
-        "stock: ch. 39 --jabra-keep JK-5 hooks the classifier store "
-        "0x01E7EC98 instead (this tbh site untouched)")
-    # Recognition only (static): the --jabra-keep 252 B window is a prefix of
+        "ch. 39 --jabra-keep JK-10 arm hook at this site "
+        "(mutually exclusive)")
+    patches["inchfpbail"]["states"]["jkbail"] = JK_BAIL_HOOK
+    patches["inchfpbail"]["labels"]["jkbail"] = (
+        "ch. 39 --jabra-keep JK-11 conditional bail stub at this site "
+        "(mutually exclusive)")
+    # Recognition only (static): the --jabra-keep 286 B window is a prefix of
     # the R5 cave run window (same VA 0x01EA7722). Recognise every payload the
     # inchrdlcave site knows (R5 / R6a / R6b-R8 variants / LED-probe / legacy
-    # R1-e-F3 / bindc) sliced to 252 B, so images carrying those blobs still
+    # R1-e-F3 / bindc) sliced to 294 B, so images carrying those blobs still
     # pass find_app_start() and --show stays clean (findings/39 SS39.19).
     for _jk_mk, _jk_mv in list(patches["inchrdlcave"]["states"].items()):
         if _jk_mk not in patches["jkcave"]["states"]:
@@ -3684,10 +3973,50 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
             if c2 != (ptt2_action, odptt_action)
         ],
     }
+    # Recognition only (static): teach every sibling site the SUPERSEDED JK-15
+    # payloads (findings/39 SS39.50/SS39.52) so images carrying the JK-15 cave
+    # and tbh hook (work/ch39_jk15.bin abb18236...) still pass find_app_start()
+    # and --show stays clean - same lesson as SS39.19/SS39.23: sites sharing
+    # the 0x01EA7722 run or the 0x01E61270 tbh site must mirror sibling states.
+    _jk15_win = JK15_LEGACY_CAVE_BYTES + b"\x00" * (
+        295 - len(JK15_LEGACY_CAVE_BYTES))
+    for _jk15n, _jk15q in patches.items():
+        if _jk15q.get("kind") == "multi" or "ctx_va" not in _jk15q:
+            continue
+        if (_jk15n != "jkcave" and JK_CAVE_VA <= _jk15q["ctx_va"]
+                < JK_CAVE_VA + len(JK15_LEGACY_CAVE_BYTES)):
+            _o = _jk15q["ctx_va"] - JK_CAVE_VA
+            _jk15q["states"].setdefault(
+                "jk15legacy", _jk15_win[_o:_o + len(_jk15q["ctx_base"])])
+            _jk15q["labels"].setdefault(
+                "jk15legacy", "ch. 39 --jabra-keep JK-15 cave occupies this "
+                              "window (superseded, mutually exclusive)")
+        if _jk15n != "jktbh" and _jk15q["ctx_va"] == JK_TBH_HOOK_VA:
+            _jk15q["states"].setdefault("jktbh15", bytes.fromhex("82ea8632"))
+            _jk15q["labels"].setdefault(
+                "jktbh15", "ch. 39 --jabra-keep JK-15 tbh hook at this site "
+                           "(superseded, mutually exclusive)")
+    # Recognition only (static): teach every sibling site the SUPERSEDED JK-16
+    # arm-mailbox payload (findings/39 SS39.52/SS39.53) so the flashed
+    # work/ch39_jk16.bin image still passes find_app_start() and --show stays
+    # clean (same lesson as SS39.19/SS39.23/SS39.52).
+    _jk16_win = JK16_LEGACY_CAVE_BYTES + b"\x00" * (
+        len(JK_CAVE_BYTES) - len(JK16_LEGACY_CAVE_BYTES))
+    for _jk16n, _jk16q in patches.items():
+        if _jk16q.get("kind") == "multi" or "ctx_va" not in _jk16q:
+            continue
+        if (_jk16n != "jkcave" and JK_CAVE_VA <= _jk16q["ctx_va"]
+                < JK_CAVE_VA + len(JK16_LEGACY_CAVE_BYTES)):
+            _o = _jk16q["ctx_va"] - JK_CAVE_VA
+            _jk16q["states"].setdefault(
+                "jk16legacy", _jk16_win[_o:_o + len(_jk16q["ctx_base"])])
+            _jk16q["labels"].setdefault(
+                "jk16legacy", "ch. 39 --jabra-keep JK-16 cave occupies this "
+                              "window (superseded, mutually exclusive)")
     # Recognition only (static): the jkcave window (len(JK_CAVE_BYTES))
     # overlaps the legacy caves of the 0x01EA7722 free run (R3/R4 @212,
     # R1-e cmd5t @134, presst @174, r1/r1b @30, R6b-R8 CUR @174, bindc/gate
-    # @0).  Their 252 B window views are composites (zeros + payload slices;
+    # @0).  Their 294 B window views are composites (zeros + payload slices;
     # payloads may extend past the window end), so resolve them dynamically
     # from the site defs instead of enumerating every combination
     # (findings/39 SS39.23).  Mirrors/teach loops above stay: they feed
@@ -3712,6 +4041,13 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
         (206, D1_THUNK_CAVE_BYTES),                 # --d1-target-wait thunk
         (212, INCMODE3_CAVE_BYTES),                 # R3 --incoming-mode3
         (212, INCHFP_CAVE_BYTES),                   # R4 --incoming-hfp
+        (0, JK5_LEGACY_CAVE_BYTES),                   # ch. 39 JK-5 --jabra-keep (SS39.23)
+        (0, JK6_LEGACY_CAVE_BYTES),                   # ch. 39 JK-6 --jabra-keep (SS39.25)
+        (0, JK7_LEGACY_CAVE_BYTES),                   # ch. 39 JK-7 --jabra-keep (SS39.28)
+        (0, JK8_LEGACY_CAVE_BYTES),                   # ch. 39 JK-8 --jabra-keep (SS39.31)
+        (0, JK9_LEGACY_CAVE_BYTES),                   # ch. 39 JK-9 --jabra-keep (SS39.33)
+        (0, JK15_LEGACY_CAVE_BYTES),                  # ch. 39 JK-15 --jabra-keep (SS39.48/50)
+        (0, JK16_LEGACY_CAVE_BYTES),                  # ch. 39 JK-16 --jabra-keep (SS39.52/53)
     ]
     _jk_ov = [(q["va"] - JK_CAVE_VA, q) for n, q in patches.items()
               if n != "jkcave" and q.get("kind") != "multi"
@@ -4564,24 +4900,40 @@ def main():
         "--jabra-keep",
         dest="jabra_keep",
         action="store_true",
-        help="TWO-DEVICE JABRA-FIRST KEEP (ch. 39 SS39.19, UNTESTED): hooks "
-        "the classifier routing-byte store 0x01E7EC98 (the ONLY "
-        "authoritative write of b[0xB464]; JK-2's tbh hook 0x01E61270 never "
-        "armed in the field, SS39.18). The cave replicates the stock store "
-        "for every mode, then at mode 3 (headset connect classification) "
-        "with state 0 and exactly one conn record inuse it saves the app "
-        "current-device handle (_DAT_00010372) and dials the TID-PTT button "
-        "(6F:E5:E7:FB:12:4F, hardcoded) with USP(1,6,BTN) posted DIRECT to "
-        "dispatcher 0x01E1792E; at the button's mode-1 classification it "
-        "restores the saved Jabra handle so audio stays bound natively to "
-        "the headset while the button's SPP ch2 keys keep working (SPP RX "
-        "is ungated). One-shot terminal state (no 0xF0 re-arm -> a re-dial "
-        "loop is structurally impossible). Button-first = stock "
-        "passthrough. Requires the S1 base (--bt 4 + E7 kick-NOPs + "
-        "--conn-num=2). Compiled-C cave 252 B @0x01EA7722 (14 B "
-        "register-preserving preamble + 238 B body, work/ch39/jk5_c.c); "
-        "SPP session open + record-consistency restore (SS39.22); upstream "
-        "oracle clean, jl_sim 14/14 PASS 2026-11-21, hardware UNTESTED."
+        help="TWO-DEVICE JABRA-FIRST KEEP (ch. 39 SS39.39/40, UNTESTED): "
+        "dual-hook. ARM = tbh connect-complete hook 0x01E61270 (stock "
+        "50ee640d -> call jkb 0x01EA77B0): fires on EVERY connect-complete "
+        "incl. incoming auto-joins (incoming joins NEVER classify - a "
+        "classifier-only arm cannot fire on the real flow, SS39.35); gates "
+        "state 0x1C010==0 (one-shot per boot) + exactly-one conn record "
+        "inuse + sole record != BTN (button-first = stock passthrough), "
+        "captures the joiner addr+handle, then posts USP(1,6,BTN) "
+        "(6F:E5:E7:FB:12:4F, hardcoded) DIRECT to dispatcher 0x01E1792E "
+        "DIRECT - the JK-4/5 field-proven landing form - then SCHEDULES "
+        "BOUNDED RETRY: TMRADD(0, jkt, 1000 ms), 6 shots max (counter "
+        "0x1C028, SS39.45 - NOT the dead 500 ms flood; NEVER the dial "
+        "wrapper 0x01E600B4 - its 0x4A preamble kills the incumbent SPP). "
+        "TAIL = classifier routing-byte store hook 0x01E7EC98 (the ONLY "
+        "authoritative write of b[0xB464]): replicates the stock store for "
+        "every mode; while ST_DIAL a name-result flips state to ST_LANDED "
+        "(landing detector - pure RAM write). JK-13 (SS39.43/45) IS TAIL-FREE: "
+        "the SPP open, app-record restore and MIC/SPK enablers are DISABLED "
+        "(the JK-11 freeze-at-landing was that tail's first live run, SS39.42; "
+        "JK-12 DIAG then landed 0/5 - land RATE is the wall, SS39.45: hence "
+        "the bounded retry above; jkt re-dials instead of binding). Re-enable "
+        "= JK-14 (deferred to top-level tick) after the card decides. "
+        "Requires the S1 base (--bt 4 + E7 kick-NOPs + --conn-num=2). "
+        "Hand-assembled dual-entry cave 294 B @0x01EA7722..0x01EA7848 "
+        "(14 B preamble + 280 B body, work/ch39/jk13_a.S via the upstream "
+        "oracle assembler); objdump + oracle 0 ???, jl_sim jk13_sim.sh PASS "
+        "2026-11-29. JK-11 BAIL BYPASS: the stock is_1t2 dial bail "
+        "0x01E17A2A (80f8cb00) becomes goto32 -> 28 B stub @0x01EA959C "
+        "(cross-version ALLZERO window, 0 inbound ptrs): forwards to the "
+        "stock post path 0x01E17A2E ONLY when is_1t2 is false OR state "
+        "0x1C010 == ST_DIAL (our one-shot window); otherwise the stock "
+        "drop 0x01E17BC4 is preserved byte-for-byte - the SS37.16/17 "
+        "global-NOP crash class is structurally excluded (stub sim 6/6). "
+        "Hardware UNTESTED."
     )
 
     ap.add_argument(
@@ -5000,7 +5352,7 @@ def main():
     if args.bind_c:
         wanted += ["bindchook", "bindccave", "bindcdial", "inchfpbail"]
     if args.jabra_keep:
-        wanted += ["jkhook", "jkcave"]
+        wanted += ["jkcave", "jktbh"]
     wanted = list(dict.fromkeys(wanted))
     if ({"pfbody7", "pfbody8", "pfrelease", "pflabels"} & set(wanted)
             and PF_LITERAL_PATCHES & set(wanted)):
