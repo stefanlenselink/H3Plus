@@ -3190,3 +3190,409 @@ churn-wake test ≤60 s; P4 = hijack-gone test; P3a = no-re-dial-after-success).
 
 **UNTESTED** — hardware verdict → §39.56. GOAL PASS = P1a y + P1b y + P2a y +
 P2b y + P2c y + P2d y + P2e y + P3b n.
+
+
+## §39.56 JK-17 FIELD VERDICT 2026-12-01: strict GOAL FAIL #14 (P1b n) — but the FIRST-EVER GOAL-AUDIO STATE observed: the engine WORKS, the timer wake is DEAD
+
+Card `work/logs/ch39_jk17c_card_20261201_134632.txt` on image `work/ch39_jk17.bin`
+`0aaf1300…`. User free-text (verbatim): *"once the TID-PTT landed, TX: jabra mic,
+RX: jabra earphones, TID-PTT connected but no PTT action / and no other feedback of
+live besides the red/green blinking leds where off."*
+
+**Card answers:** P0 y (deleted both pairings; paired TID-PTT first, then Jabra —
+which kicked the PTT — then radio OFF). P1a **y** (Jabra connected on its own =
+stock boot reconnect healthy). P1b **n** (button NEVER auto-dialed within 60 s).
+P1c n (no freeze/reboot). P2/P3 skipped by the card's P1b gate. P4 = "y only when
+the button is turned OFF, otherwise the TID-PTT connects". E5 = 1/4 cold boots the
+button landed. Verdict line: FAILS: P1b.
+
+**★★ MILESTONE — goal audio FORM achieved for the first time in the 14-attempt
+series.** With both devices up: **TX = Jabra mic, RX = Jabra earphones** (every prior
+attempt since ch. 30 = TX TID-PTT mic + RX silence/speaker). The direction inversion
+is CONFIRMED on hardware: bind stays NATIVE on the first device (Jabra = stock boot
+dial), the button rides in as the SECOND device via the armed-mailbox fold-dial. The
+goal ENGINE (arm mailbox `0x1A5F1` + dispatcher wake → fold → deferred dial LANDS
+with the Jabra ACL up) is now proven end-to-end for audio; only two things are missing:
+(i) a SPONTANEOUS wake, (ii) the button's SPP session (keying).
+
+**Landing mechanism actually used this run:** the JK-16 GOLD path again — a
+menu-Connect press churned the controller, the dispatcher woke, the event-0 epilogue
+folded the armed mailbox, the DEFERRED dial landed the button. (P4 with the button ON
+still hijacked to the PTT = the same armed-mailbox mechanism alive minutes after boot.)
+
+**☠ TIMER WAKE DEAD — triple evidence the 3 s tick NEVER fired:** (1) P1b n across
+all E5 boots; (2) no 3 s LED churn ever observed; (3) DECISIVE: the 20-tick cap (~60 s)
+would have cleared the mailbox + ST_DONE → the P4 hijack at minutes-after-boot proves
+counter `0x1C028` never reached 20 → callback `jkt` never ran → `TMRADD(0,jkt,3000)`
+registered at arm NEVER FIRED. The arm itself DID fire (mailbox armed = straight-line
+code before the TMRADD call; sim T1 verified program order).
+**Context hypothesis:** identical TMRADD form `call 0x01E249CE(0, cb, ms)` DID fire in
+JK-7 (armed from the CLASSIFIER hook `0x01E7EC98` = btstack dispatcher task context,
+§39.30 field evidence: retry ticks landed repeatedly, ~10 s page-timeout LED drops)
+but NEVER from the tbh hook `0x01E61270` (app bt-task `FUN_01e60e44` loop; JK-13's
+tick firing was never field-confirmed, JK-17's is now field-DENIED). Timer registration
+apparently binds to the calling task's service loop; the app bt task does not pump it.
+
+**Clear-on-success UNCONFIRMED (open ambiguity):** if the P4 test boot is the boot
+where the button landed, the mailbox was STILL armed after the landing → the tbh
+clear-on-success did NOT fire (candidate cause: the app bt loop's case-0xB connect path
+for the SECOND device may bypass `0x01E61270`, or the both-inuse read raced the record
+marking). The card's gate ordering leaves the landing-vs-P4 boot sequence ambiguous.
+JK-18 removes the dependency: clear moves INTO the tick (self-check every 3 s).
+
+**Keying wall = SPP session (predicted, not new):** TID-PTT ACL connected, no `+SPP`
+events = the fold-dial opens ACL only (same as §39.22 JK-4's first wall). Lever ready:
+SPP-open `0x01E1782C(0x1C018, 0, 0x1101)` (JK-4 hardware-proven to bring keying up).
+
+**NOT A DAILY DRIVER:** armed mailbox persists (hijack window) until landing/cap; no
+keying; radio gives no UI feedback of the second device (LEDs off).
+
+**→ JK-18 design (next):** move ARM + tick to the CLASSIFIER hook `0x01E7EC98`
+(JK-7-proven firing context; store-first replication per JK-3; arm guard mode==3 &&
+state==0 && exactly-one-inuse && sole!=BTN) — the tick then does BOTH the wake shot
+`USP(1,6,mailbox)` AND the success check (both records inuse → SPP-open + clear +
+ST_DONE). tbh hook `0x01E61270` returns to STOCK (zero regression surface on the
+connect flow). Cave budget: 296 B window, arm moves out of tbh body — sizes to be
+worked out in §39.57 static (classifier resume discipline from `work/ch39/jk3_c.c`).
+
+
+## §39.57 JK-18 STATIC PASS 2026-12-01: classifier store-site mechanics + TMRADD task-context discovery + SPP-open decode
+
+Official-objdump + `pi32dis --upstream` session on stock `work/app_dec.bin`, driven
+by the §39.56 verdict (timer armed from the tbh hook NEVER fired; armed from the
+classifier hook in JK-7 it DID). All facts byte-exact STATIC unless marked.
+
+**1. ★ TOOLING BUG (record): the upstream-oracle `disasm` invocation used all
+session long was broken.** `python3 -m pi32v2isa disasm <hex>` needs
+SPACE-SEPARATED byte pairs (`xxd -p -c 1 f.bin | tr '\n' ' '`); a single long hex
+token raises `ValueError` and `grep -c '???'` on the empty output = FALSE PASS.
+Every prior oracle check (JK-13..JK-17) was vacuous; the LLVM
+`objdump -d --mcpu=r3` 0-`???` checks were real. JK-17 (296 B) and JK-18 (294 B)
+bodies re-verified with correct spacing: **0 unknowns both** — no decode debt
+found, but the class of error is recorded here so it never re-enters the chain.
+
+**2. Classifier store site (routing byte `0xB464`) fully decoded.** Reached ONLY
+via the btstack dispatcher case 7 name-result (fires on radio-DIALED connects once
+the remote name is read; incoming joins never classify):
+```
+01E7EC90 40e07802  r0 = 0x278
+01E7EC94 d8ee7000  r0 = b[r7 + r0] (u)   ; app current-device byte
+01E7EC98 52ee541d  b[r5 + 0xD4] = r1     ; THE STORE (r5=0xB390, r1=mode 1-4) = hook site
+01E7EC9C 2055      if (r0 == 0) goto 0x01E7ED48   ; r0 LIVE into +4 - must survive the hook
+```
+**3. JK_PRE preamble (14 B `79040516101680ea020050165904`, JK-3 field-proven** -
+its classifier hook fired and auto-dialed, first ever, §39.20):
+`7904 push {rets,r9-r4}` / `0516 r5=r0` (stash LIVE r0) / `1016 r0=r1` (body arg0 =
+mode) / `80ea0200 call body@+14` (target fixed at cave+14 - position-dependent) /
+`5016 r0=r5` (restore) / `5904 pop {pc,r9-r4}` → resumes `0x01E7EC9C`. The hook is
+`encode_call(0x01E7EC98, 0x01EA7722)` = `81ea4345` (link REQUIRED for the pop).
+Body may clobber r0-r3; r4-r9 + rets + live r0 are preamble-saved. The body
+REPLACES the hooked-out store (writes `b[0xB464]` itself for every mode).
+
+**4. TMRADD `0x01E249CE(0, cb, ms)` internals.** `if (r2 <= 3) r2 = 3` clamp →
+`0x01E248EC` node init (`[r0+4]=r1; [r1]=r0; rts`) / ms>3 path `0x01E2482E`: find
+entry id==r0 in list head RAM `0xB348`, `b[entry+0x1E]` check, `[entry+24] |=
+0x1000000`, tail-call OS post `0x02002DE0(0x1111C, id|0x300000)`; arm/re-arm fn
+`0x01E249F2` walks the `0xB348` list (`h[+0x1C]==id`, due `[r0=now]+ms` at `+0x14`,
+flags `+0x18/+0x1B`; OS-blob calls `0x02001634`/`0x02003790`/`0x020018BE`/
+`0x02002722`). Which task SERVICES the list is not resolvable from the blob
+statically - the EMPIRICAL record is decisive: identical `call 0x01E249CE(0, jkt,
+ms)` **fired repeatedly in JK-7 armed from the CLASSIFIER hook** (btstack task
+context, §39.30) and **never fired in JK-17 armed from the tbh hook** (app bt-task
+`FUN_01e60e44`, §39.56 triple evidence). ⇒ register timers from btstack-task
+context, full stop.
+
+**5. SPP-open `0x01E1782C(r0=addr, r1, r2)` fully decoded.** `r3=[0x1A740]` SPP
+control block; null → return -1; `b[cb+6] != 0` (busy) → return -2; `r1==0` →
+`r1 = r2.l` (= `0x1101`) → `0x01E1750C` (`spp_connect` single-session chokepoint
+§27.16); `r1==1` → `0x01E173EC` (`spp_channel_disconnect`); `r1==2` → CID →
+`0x01E17702(0x1200)`. NO internal locking (not thread-safe). Stock callers are all
+in the btstack-dispatcher region (`0x01E179F2`, `0x01E20F16`, `0x01E21460/4A8/5F4`,
+`0x01E21F70`, `0x01E22E20`, SPP SM `0x01E2351E`). **No USP command exists for
+SPP-open** (relay table: 1/3/4 param writes, 5 disconnect, 8 profile state, 0xb
+name→dial, 0x15 LE, 0x16 window, 0x82 create-conn; 7/9/10/13/14/20/24/25/26
+no-ops). JK-4 proved the call WORKS from the classifier mode-1 branch (keying with
+good audio, §39.22) - JK-18 uses exactly that context.
+
+**6. JK-18 design = arm + success in the classifier, tick as wake generator.**
+`jkc` @`0x01EA7722` (JK_PRE + body @`0x01EA7730`): store replica ALL modes;
+mode==3 && state==0 && exactly-one-inuse (`(b[0x1A5CA]^b[0x1A5E6]) & 0x20`) →
+mailbox `0x1A5F1..F6` := BTN `6F:E5:E7:FB:12:4F` byte-wise + `0x1C018` := BTN
+(dword `0xFBE7E56F` + dword `0x4F12` at `+12`; top 2 B = scratch) + ST_ARMED
+`0x4A4B0001` + `TMRADD(0, jkt, 3000)`. mode==1 && state==ST_ARMED (= the folded
+dial LANDED the button - name result fires on dialed connects, JK-3/4-proven) →
+`SPP-open(0x1C018, 0, 0x1101)` + `clmbx` (zero mailbox + ST_DONE `0x4A4B0002`) →
+tick dies at its state guard, **hijack window CLOSED, VM-last clean**. `jkt`
+@`0x01EA77D2`: state!=ST_ARMED → stop; counter `0x1C028`++ ==20 (~60 s) → clear +
+DONE (bounded); else wake shot `USP(1, 6, 0x1A5F1)` + re-arm. **tbh hook RETIRED
+- `0x01E61270` back to stock `50ee640d` (zero connect-flow regression surface).**
+sole!=BTN guard dropped (mode==3 + exactly-one-inuse ⇒ sole is the Jabra).
+**Risks (card-tested):** (i) churn-wake from the timer is UNTESTED - proven class
+is menu-Connect churn waking the dispatcher (§39.53 GOLD); (ii) SPP-open at the
+mode-1 name result vs JK-4's ST_DIAL timing - same function, same task, earlier by
+one event, session-refusal possible; (iii) vendor arm `0x01E21C3E` may re-write the
+mailbox with its own target (benign - shots dial whatever is in the mailbox);
+(iv) button-off mid-window = page-timeout churn until cap (≤60 s, recorded).
+
+## §39.58 JK-18 BUILT + STAGED 2026-12-01: `work/ch39_jk18.bin` `c38b02e8…` (S1 + 2 sectors, 276 B)
+
+**Body.** `work/ch39/jk18_a.S` hand-asm (oracle `pi32v2isa as` + `ld
+-Ttext=0x01EA7722`), **294 B** `0x01EA7722..0x01EA7847` (+2 B zero pad, window
+hard end `0x01EA7849`). Symbols `jkc=0x01EA7722`, `jcb=0x01EA7730`,
+`jkt=0x01EA77D2`, `clmbx=0x01EA782A`. `llvm-objdump -d --mcpu=r3` 0 `???`;
+upstream oracle disasm (correct `-c 1` spacing per §39.57.1) 0 unknowns. Trims
+to fit: imm compares `if (r0 != 3)` / `if (r0 != 1)` (`80f8` form, JK-17-proven)
+replaced `rX = imm` + reg-compare pairs.
+
+**Patcher (`--jabra-keep` = JK-18).** `JK_BODY_BYTES` = 294 B (cave pad formula
+296 - len → 2 B); asserts: JK_PRE head `[0:14]` IN, store replica `64b40000` +
+`9840` IN, SPP-open `2c78e101` NOW IN, USP/TMRADD/`d277ea01`/`2a78ea01` IN;
+NOT-IN `05004b4a`/`02e109e0`/`04004b4a`/`5677ea01`/`d477ea01` (JK-17 jkt)/
+`90b30000` (tbh base gone)/`50ee640d` (tbh passthrough gone)/`82ea5732`.
+**Site flips:** `jkhook` target = jabrakeep under `--jabra-keep` AND `new` made
+conditional (`JK_HOOK if jabra_keep else JK_CLS_STORE` - BUGFIX: first build
+showed `[=] jkhook already at target` with `new` hardcoded stock; lesson: target
+flip alone is not enough); `jktbh` `new`/target → stock ALWAYS (hook retired;
+`jktbh` state kept taught for legacy recognition). **Legacy teach:** new
+`JK17_LEGACY_CAVE_BYTES` (296 B JK-17 body) + `jk17legacy` jkcave state + generic
+sibling teach loop + `_jk_reg` entry (radio holds JK-17 - must read clean).
+`wanted` = `[jkcave, jkhook]`. CLI `--jabra-keep` help rewritten (v18).
+
+**Verification.** Suites 0/0 (`verify_actions.py` + `verify_cli.py`); `--show`
+CLEAN on `work/ch39_jk17.bin` (jkcave = "JK-17 timer-wake cave (superseded)",
+jktbh = superseded hook state, jkhook TARGET stock), `work/ch39_jk16.bin`,
+`work/ch39_jk15.bin`, `work/ch32_bt_e7.bin` (all stock/native). jl_sim
+`work/ch39/jk18_sim.sh` **16/16 PASS** (T1/T1b arm: TMRADD args + store + mailbox
+bytes + `0x1C018` + ST_ARMED; T2/T2b mode-1 success: SPP-open args then clear +
+ST_DONE; T3/T4 store-only modes 2/4; T5 no re-arm while armed; T6/T7 two/zero
+inuse passthrough; T8/T8b mode-1 cold/DONE no-SPP; T9/T9b tick wake-shot +
+re-arm; T10/T10b tick silent stops; T11 cap 19→20 clear+DONE).
+
+**Image.** `work/ch39_jk18.bin` sha256
+`c38b02e8af412977ba5733195f9dfe6cb09aba44526c0197ce72080d5f999fb3` = S1
+`work/ch32_bt_e7.bin` + plaintext diff **276 B** over flash sectors
+**`{0x083000, 0x0AC000}`** ONLY (classifier hook 4 B @app `0x7EC98` = `81ea4345`;
+cave 294 B @app `0xA7722`; `0x066000` NO LONGER touched - tbh stock again). All
+byte checks green (tbh `50ee640d` @`0x61270`, redir/bail STOCK, stub zeros,
+**uboot `0x0000-0x4FFF` == stock**). Stage `work/ch39_jk18.sh` (asserts
+`['083000','0AC000']` + n==276) + card `work/ch39_jk18c.sh` (P0 FRESH pairings to
+kill JK-17 VM-last residue; P1b = classifier-timer churn-wake test ≤60 s; P2b =
+SPP-open keying test; P3a = no-re-dial-after-success; P4 = hijack-gone).
+
+**UNTESTED** - hardware verdict → §39.59. GOAL PASS = P1a y + P1b y + P2a y +
+P2b y + P2c y + P2d y + P2e y + P3b n.
+
+
+## §39.59 JK-18 FIELD VERDICT 2026-12-01: strict GOAL FAIL #15 (P1b n, E5 0/4) — classifier arm CONFIRMED again via the P4 hijack; the tick died from BOTH contexts
+
+**Run**: card `work/ch39_jk18c.sh`, log
+`work/logs/ch39_jk18c_card_20261201_201856.txt`, radio on JK-18 `c38b02e8…`.
+User headline (verbatim): *"Reconning the already connected device give some side
+effects (hanging radio) while the button was still flashing red/green turning the
+button of resumed the radio seems like it was half-way or partly connected / in
+the process of connecting…"*
+
+**Per-step**: P0 y (fresh pairings, VM-last = Jabra). **P1a y** (Jabra connected
+natively on boot). **P1b n** — button NEVER auto-dialed ≤60 s (NOTED
+"TIMER-WAKE hypothesis FAILS"). P1c n (no freeze/reboot). P2/P3 skipped by card
+gates. **P4** (answered n-a but rich free-text, verbatim): *"when button is
+powered off it connects the Jabra, while (I only managed to produce it once) when
+keeping the button on I got once it stole the link while I tried the menu item for
+the Jabra the TID-PTT was connected and the radio was still connecting…and
+turning on the jabra restulted in Jabra and TID-PTT connected."* E5 = **0/4**
+cold boots landed. Card verdict line: FAILS: P1b.
+
+**Decisive inferences**:
+1. **Classifier arm FIRES + engine ALIVE** — the P4 hijack (menu-Connect of the
+   Jabra → the BUTTON stole the link = dispatcher wake → event-0 epilogue
+   folded the ARMED mailbox → deferred dial landed the button once) proves the
+   classifier-mode-3 arm armed the mailbox at boot, exactly as designed, and the
+   fold-dial lands (2nd independent confirmation after §39.53). Jabra powered
+   on afterwards → **Jabra + TID-PTT BOTH connected** = goal-state form seen a
+   2nd time (bind caveat: first device = BTN in that sequence).
+2. **TMRADD tick DEAD from the classifier context too** (0/4 auto-landings +
+   hijack still alive minutes after boot = the 20-tick cap was NEVER reached =
+   `jkt` never ran). Combined with §39.56 (dead from tbh context) the
+   per-task-context hypothesis of §39.57 is SUPERSEDED — the same-day root
+   cause is §39.60: **TMRADD never binds the callback at all**. The JK-7
+   §39.30 "tick fired" attribution is corrected: that landing was the
+   single classify-time dial catching the button's advertising window, plus
+   vendor retries — not our tick.
+3. **Churn-wake was NEVER actually tested** — with the tick dead there were no
+   timer-context USP shots at all. The §39.56 conclusion "timer churn does not
+   wake the btstack task" must be downgraded to UNTESTED. Likewise the
+   process-now-vs-defer model (§39.54) says a tick posted `USP(1,6,mailbox)`
+   churns without landing — but a *deferred* post (flag `b[0x1C0A6]` forced)
+   from ANY context enqueues event 1 and wakes the task: untested, prime lever.
+4. **The "hanging radio" side-effect = the armed-mailbox hijack** (known JK-16
+   hazard): menu-Connect of the Jabra → fold dials the BUTTON instead → the
+   radio pages the flashing button ~10 s while the app wait-loop stalls; button
+   OFF → page fails → resumes. Unbounded in practice because the cap tick is
+   dead. **JK-18 must NOT ship.**
+
+**State after run**: the goal engine is proven twice organically; every piece
+works EXCEPT a self-sustaining trigger. Next: §39.60 timer-module static
+(root cause) → JK-19 = correctly-registered periodic trigger + forced-defer
+dial post, no armed mailbox left dangling (bounded arm window + clear-on-success).
+
+## §39.60 STATIC PASS 2026-12-01: TMRADD ROOT CAUSE — `0x01E249CE(id,cb,ms)` NEVER STORES THE CALLBACK: it only (re)starts an EXISTING entry with `id == r0`
+
+Official-objdump + `pi32dis --upstream` on `work/app_dec.bin`. All byte-exact
+static; no flash.
+
+1. **Vendor caller arg scan** (`tools/xref.py work/app_dec.bin 0x01E249CE`, ~30
+   sites): EVERY vendor caller uses **id = 0** — `0x01E22324` (dispatcher
+   event-0 region: `TMRADD(0, 0x01E223C6, 10 ms)` — 6 B before the epilogue
+   fold `0x01E2232E`), `0x01E61300` (bind timer `(0, 0x01E7ED80, 500)`),
+   `0x01E7EBFA` (INSIDE the classifier fn before the store `(0, 0x01E7E80E,
+   500)`), `0x01E23F56` `(0, r8, 1)`. So id=0 matches vendor usage — not an id
+   problem. `findva` 0x01E249CE = 0 pointer refs (direct calls only).
+2. **Entry decode** `0x01E249CE`: `if (r2 <= 3) { r2 = 3; … goto 0x01E248EC }
+   else goto 0x01E2482E` (min-ms clamp). **ms>3 path `0x01E2482E`**: push{r5,r4};
+   r4=id; lock `0x02001634`; walk list head RAM `0xB348` (`r5=[head]`; loop:
+   `r5==head` → NOT-FOUND; `h[r5+0x1C] != id` → next); **FOUND** path: unlock
+   `0x02001650`, sub-loop `0x01E24850` (`call 0x02001836`; `r1=[entry+0x10]`;
+   `call 0x021127B8`; …), `if (b[entry+0x1E] != 0)` loop, then
+   `0x01E24868: lock; [entry+24] |= 0x1000000` (start flag). **SHARED TAIL
+   `0x01E24870`**: unlock; `r5 = 0x01E9BB6C`; `call 0x02001836`; if r0==0
+   r0=r5; `r1 = id | 0x300000`; `call 0x02002DE0`; `r0 = 0x1111C`; pop;
+   `goto 0x02002722` (OS post).
+   ⇒ **The ms>3 path NEVER STORES `r1` (the callback) anywhere.** TMRADD =
+   "(re)start the timer ENTRY whose `+0x1C == id`"; with no such entry NOTHING is
+   created — just an OS post. Callback binding happens at entry REGISTRATION
+   (separate API — §39.61 hunt). Related fns: `0x01E249F2` arm/extend
+   (walk id, `[entry+0x14] = now(0x02003790) + r4`, flags `+0x18/+0x1B`),
+   `0x01E24898` resume, `0x01E248EC` node-init/list-insert (`[r0+4]=r1; [r1]=r0`),
+   `0x01E248D2` unlink.
+3. **★★ ROOT CAUSE of every dead tick** (JK-13 unconfirmed, JK-17 tbh-arm,
+   JK-18 classifier-arm — consistent REGARDLESS of task context): our
+   `TMRADD(0, jkt, 3000)` merely re-started whatever vendor entry owns id 0 (cbs
+   `0x01E223C6`/`0x01E7ED80`/`0x01E7E80E` per registration) — **our `jkt` was
+   never registered anywhere**. Slot id 0 is a shared vendor slot re-armed
+   constantly by app code; our call was a benign no-op-ish poke.
+4. **Consequences for the series**: (a) §39.56 "timer churn does not wake the
+   task" = UNTESTED (no churn was ever generated); (b) JK-7's landing (§39.30)
+   re-attributed to the single classify-time dial + vendor retries; (c) the
+   §39.47 "dial-while-connected route DEAD" verdict (JK-13 0/10) actually
+   tested SINGLE-SHOT classify-time dials only — the bounded-retry engine never
+   ran; (d) the wake problem is still open, but a *working* periodic trigger has
+   never existed in any build — finding the registration API (or building the
+   timer node ourselves: entry fields `+0x1C id`, `+0x14 due`, `+0x18/+0x1B`
+   flags, `+0x1E` busy, `[+24] |= 0x1000000` start, list head `0xB348`, insert via
+   `0x01E248EC`) unblocks the whole class. **§39.61 = timer-registration hunt.**
+
+
+## §39.61 TIMER MODULE FULLY DECODED 2026-12-01: TMRADD NEVER CREATES — CREATE `0x01E248EC` is the only cb-binding primitive (all dead ticks root-caused)
+
+Byte-exact static pass on stock `work/app_dec.bin` (`pi32dis --upstream`, ranges
+`0x01E2482E`-`0x01E24A30`). SUPERSEDES the §39.57 task-context hypothesis AND the
+§39.30 JK-7 "tick fired" attribution: the tick was never bound in ANY context.
+
+**1. `TMRADD 0x01E249CE(a0=id, a1=cb, a2=ms)`** = `if (r2 <= 3) { r2 = 3; r3 = 1;
+goto CREATE } else goto 0x01E2482E`.
+
+**2. `0x01E2482E` (ms>3 path)**: lock `0x02001634`; walk list head RAM `0xB348`
+comparing `h[entry+0x1C] == id`. FOUND → busy-drain loop (`b[+0x1E]`; calls
+`0x02001836`/`0x021127B8`/`0x02001F82`) then `[entry+24] |= 0x1000000` (start).
+NOT FOUND → straight to the shared tail `0x01E24870`. TAIL: unlock;
+`r1 = id | 0x300000`; `call 0x02002DE0`; `r0 = 0x1111C`; `goto 0x02002722` (OS
+post). **NEITHER branch creates an entry or stores the cb — the ms>3 path NEVER
+creates.**
+
+**3. ★★★ ROOT CAUSE of the JK-13/17/18 dead ticks (context-INdependent):** auto-id
+creation maps 0→1, so NO list entry can ever hold id 0 → every
+`TMRADD(0, jkt, 3000)` was a NOT-FOUND = bare OS post. Our `jkt` was NEVER bound.
+One instruction path explains all three field failures; the tbh-vs-classifier
+context theory is dead.
+
+**4. `CREATE 0x01E248EC(a0, a1=cb, r2=ms, r3=flag)`** — the ONLY cb-binding
+primitive (xref: 0 direct calls; entered only via the TMRADD ms≤3 goto and thunk
+`0x01E249DE: r3 = 0; goto CREATE` which DOES have vendor callers
+`0x01E0D910`/`0x01E1C2BE`/`0x01E41484`…): lock `0x02001634`; scan STATIC POOL RAM
+`0xFFB0` stride `0x20` × 15 slots (free = `b[slot+0x1F]==0`) → claim
+(`b[+0x1F]=1`); pool full → malloc `0x01E30F36(0x20)`; `[entry+0xC] = id-arg`,
+**`[entry+0x8] = cb`**, `b[+0x1E]=0`, `[+0x18] = (keep top byte)|(ms & ~0xff000000)
+| (r3&1)<<25`, `[+0x14] = now(0x020018BE) + ms` (due); `[+0x10] = 0x01E9BB6C` or
+blob; **AUTO-ID** `h[entry+0x1C] = h[0x102F0+0xD4/0xD5]` counter (0→1, NOT our
+arg), collision walk on `0xB348`; list insert `0x01E248E0`; unlock; OS post
+`0x1111C` via `0x02002DE0`/`0x02002722`. Returns r0.
+
+**5. One-shot re-post semantics + vendor precedent:** dispatcher `0x01E22324`
+`TMRADD(0, 0x01E223C6, 10)` re-posted from its own region; repeated-CREATE site
+`0x01E23F56 TMRADD(0, r8, 1)` (ms≤3 → CREATE every call) — if entries were not
+freed after firing, the VENDOR itself would exhaust the 15-slot pool. Blob-side
+free assumed (opaque RAM lib, same class as the ch. 36 LED blob).
+
+**6. JK-19 FIX:** call CREATE DIRECTLY: `r0=0; r1=jkt; r2=3000; r3=1` (the only
+creation flag TMRADD itself uses) via `r5 = 0x01E248EC; call r5` — ISA
+`000000001100XXXX call rX` accepts ANY register (probe-assembled +
+`llvm-objdump --mcpu=r3` verified: `c5ff ec48e201` / `4321` / `c500`). Re-post
+CREATE every tick (one-shot); the 20-tick cap bounds total creations ≤ 21/boot
+even if the blob never frees.
+
+**7. JK-19 = JK-18 body with EXACTLY ONE new variable (the timer creation).** The
+wake model is UNCHANGED and was never actually tested (the tick never fired):
+process-now churn wakes the dispatcher fold — the menu-Connect that LANDED the
+button twice organically IS process-now churn (§39.53/§39.59). The
+defer-flag-force trick is DROPPED: churn-wake is the proven class, direct enqueue
+would add a second unproven assumption. Counter moved to `[r4+24]` (r4 = 0x1C010
+held; same cell 0x1C028) to fund the +4 B of the CREATE call → body 292 B ≤ 296.
+
+
+## §39.62 JK-19 BUILT + STAGED 2026-12-01: `work/ch39_jk19.bin` `949a8e57…` (S1 + 2 sectors, 275 B) — first correctly-CREATED timer on this chip
+
+**Body.** `work/ch39/jk19_a.S` hand-asm (oracle `pi32v2isa as` + `ld
+-Ttext=0x01EA7722`), **292 B** `0x01EA7722..0x01EA7845` (4 B zero pad to the HARD
+window end `0x01EA7849`; `0x01EA784A+` = `f800` stock). Symbols
+`jkc=0x01EA7722` / `jcb=0x01EA7730` / **`jkt=0x01EA77D4`** (moved +2 vs JK-18) /
+**`clmbx=0x01EA7828`**. vs JK-18 exactly three changes: (i) arm timer start =
+CREATE `0x01E248EC(r0=0, r1=jkt, r2=3000, r3=1)` DIRECT via `r5`
+(`c5ff ec48e201` + `c500`; `4321` = r3=1) instead of the cb-blind TMRADD;
+(ii) tick re-post = same CREATE sequence (one-shot semantics, vendor precedent
+`0x01E22324`); (iii) tick counter moved to `[r4+24]` (cell `0x1C028`, `4066`/`c066`
+short forms) to fund the +4 B. Unchanged: store replica all modes, mode-3 arm
+guards (state==0 && XOR-exactly-one-inuse), mailbox `0x1A5F1..F6` + `0x1C018` :=
+BTN at arm, mode-1 && ST_ARMED → SPP-open `0x01E1782C(0x1C018,0,0x1101)` +
+`clmbx` (zero mailbox + ST_DONE), 20-tick cap, tbh STOCK, NO record restore.
+`llvm-objdump -d --mcpu=r3` 0 `???`; upstream oracle disasm (space-separated
+bytes) 0 unknowns.
+
+**Patcher (`--jabra-keep` = JK-19).** `JK_BODY_BYTES` 294→292 B (pad formula
+→ 4 B); asserts flipped: IN now `c5ffec48e201` + `c500` (CREATE via r5),
+`d477ea01` (jkt), `2878ea01` (clmbx); NOT-IN now `ce49e201` (TMRADD gone),
+`d277ea01`/`2a78ea01` (JK-18 jkt/clmbx); design comment → JK-19 prose
+(SS39.61/62). **Legacy recognition:** new `JK18_LEGACY_CAVE_BYTES` (294 B JK-18
+body, FIELD-FAILED goal miss #15 `c38b02e8`) + `jk18legacy` jkcave state + label
++ generic sibling teach loop + `_jk_reg` entry (same pattern as jk15/16/17).
+`jkhook` unchanged `81ea4345` (cave VA unchanged); `jktbh` stays forced stock;
+wanted `[jkcave, jkhook]`.
+
+**Verification.** Import OK (292/296/294/296); `verify_actions.py` +
+`verify_cli.py` FAILURES **0/0**; `--show` CLEAN on `work/ch39_jk18.bin` (radio's
+image: jkcave = superseded JK-18 state, jkhook current — identical hook bytes,
+jktbh stock), `work/ch39_jk17.bin`, `work/ch39_jk16.bin`, `work/ch39_jk15.bin`,
+`work/ch32_bt_e7.bin` (all stock/native) — no partly-modified anywhere.
+jl_sim `work/ch39/jk19_sim.sh` **16/16 PASS** (T1/T1b arm: CREATE args
+r0=0/r1=`0x01EA77D4`/r2=0xbb8/r3=1 + store + mailbox + `0x1C018` + ST_ARMED;
+T2/T2b mode-1 success: SPP-open args then zeros + ST_DONE; T3-T8 guards;
+T9/T9b tick: USP(1,6,`0x1A5F1`) + counter bump + CREATE re-post; T10/T10b tick
+silent stops; T11 cap 19→20 clear+DONE no dial).
+
+**Image.** `work/ch39_jk19.bin` sha256
+`949a8e572f9012d4d09e06f157579c4188f23bb1526c6048005bb31de69ce33b` = S1
+`work/ch32_bt_e7.bin` + plaintext diff **275 B** over flash sectors
+`{0x083000, 0x0AC000}` ONLY (`0x066000` released — tbh stock again); all byte
+checks green (classifier hook `81ea4345` @`0x7EC98`, cave 292 B exact
+@`0xA7722`, 4 B pad zeros, `0xA784A` = stock `f800`, tbh STOCK `50ee640d`
+@`0x61270`, redir/bail STOCK, stub zeros, **uboot `0x0000-0x4FFF` == stock**).
+Stage `work/ch39_jk19.sh` (asserts `['083000','0AC000']` + n==275) + card
+`work/ch39_jk19c.sh` (P0 FRESH pairings; **P1b** = CREATE-timer auto-dial
+≤60 s; **P1b2** = ~3 s LED-churn evidence question — decisive discriminator
+even when P1b n: churn = timer ALIVE but wake model wrong, no churn = created
+entry not serviced by the OS blob → next = hook the vendor-alive 10 ms
+dispatcher timer `0x01E223C6`; P2b = SPP-open keying; P4 = hijack-gone).
+
+**UNTESTED** — the single new hardware variable is whether a CREATE-created
+entry actually fires its callback (blob-side servicing, §39.61). Verdict →
+§39.63. GOAL PASS = P1a y + P1b y + P2a y + P2b y + P2c y + P2d y + P2e y +
+P3b n.
