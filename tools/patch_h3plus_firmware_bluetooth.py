@@ -569,8 +569,9 @@ KEYCODE_PATCHES = {
 #   body A (10 B) can do PTT2 / PTT / BT-PTT / OD-PTT
 #   body B (8 B)  can do OD-PTT / BT-PTT / PTT / PTT2
 #
-# Shared tails (never patched): 0x01E75E50 current-VFO (`r0 = b[r4+0x77]>>7`),
-# 0x01E75E56 TX start (`b[r4+0x46] = r0 ...`), 0x01E75E4A OD tail
+# Shared tails: 0x01E75E50 current-VFO (`r0 = b[r4+0x77]>>7`; the only tool
+# that ever touches it is --serial-hello, ch. 43), 0x01E75E56 TX start
+# (`b[r4+0x46] = r0 ...`), 0x01E75E4A OD tail
 # (`b[r5+0xEA]` test), 0x01E75E74 plain return `5504`.
 #
 # The release dispatch is rewritten as a whole 32-byte window (0x01E75E78):
@@ -758,7 +759,7 @@ CAVE_REL_VA = CAVE_VA + 48
 H2A_TRAMP_NATIVE = bytes.fromhex("50ee7707 80a7 52ee7604 bfea2a02".replace(" ", ""))
 
 
-def _cave_images(led_probe=False):
+def _cave_images(led_probe=False, serial_hello=False):
     """The cave contents: TX handler, press helper, release helper.
 
     The handler runs in the key-0x2A standby-handler context (r7 = gp)
@@ -769,21 +770,37 @@ def _cave_images(led_probe=False):
     1 (VFO B) when the flag was set or the stock current-VFO bit when it
     was not, calls the TX start, and returns to the instruction right
     after the native call.
+
+    serial_hello (ch. 43): the tail jumps to the serial cave instead of
+    resuming, and the flag clear MOVES into the cave (the cave reads the
+    flag live to pick 'Hello BT-PTT2' vs 'Hello BT-PTT', then clears it -
+    the one-shot property is preserved). Same 36 B handler footprint.
     """
     handler = bytearray()
     handler += bytes.fromhex("50ee770c")               # r0 = b[r7 + 0xC7]
     handler += bytes.fromhex("4120")                   # r1 = 0
-    handler += bytes.fromhex("52ee771c")               # b[r7 + 0xC7] = r1
-    handler += encode_branch2(CAVE_VA + 10, CAVE_VA + 18, neq=False)
-    handler += bytes.fromhex("4021")                   # r0 = 1 (VFO B)
-    handler += encode_goto32(CAVE_VA + 14, CAVE_VA + 24)
-    handler += bytes.fromhex("50ee7707")               # r0 = b[r7 + 0x77]
-    handler += bytes.fromhex("80a7")                   # r0 = r0 >> 7
-    handler += bytes.fromhex("52ee7604")               # b[r7 + 0x46] = r0
-    handler += encode_call(CAVE_VA + 28, TXSTART2_VA)  # call TX-start core
-    handler += encode_goto32(CAVE_VA + 32,
-                             LEDPROBE_CAVE_VA if led_probe
-                             else H2A_RESUME_VA)
+    if serial_hello:
+        handler += encode_branch2(CAVE_VA + 6, CAVE_VA + 14, neq=False)
+        handler += bytes.fromhex("4021")               # r0 = 1 (VFO B)
+        handler += encode_goto32(CAVE_VA + 10, CAVE_VA + 20)
+        handler += bytes.fromhex("50ee7707")           # r0 = b[r7 + 0x77]
+        handler += bytes.fromhex("80a7")               # r0 = r0 >> 7
+        handler += bytes.fromhex("52ee7604")           # b[r7 + 0x46] = r0
+        handler += encode_call(CAVE_VA + 30, TXSTART2_VA)
+        handler += encode_goto32(CAVE_VA + 34, SERIAL_CAVE_VA)
+        handler += b"\x00" * (36 - len(handler))
+    else:
+        handler += bytes.fromhex("52ee771c")           # b[r7 + 0xC7] = r1
+        handler += encode_branch2(CAVE_VA + 10, CAVE_VA + 18, neq=False)
+        handler += bytes.fromhex("4021")               # r0 = 1 (VFO B)
+        handler += encode_goto32(CAVE_VA + 14, CAVE_VA + 24)
+        handler += bytes.fromhex("50ee7707")           # r0 = b[r7 + 0x77]
+        handler += bytes.fromhex("80a7")               # r0 = r0 >> 7
+        handler += bytes.fromhex("52ee7604")           # b[r7 + 0x46] = r0
+        handler += encode_call(CAVE_VA + 28, TXSTART2_VA)  # TX-start core
+        handler += encode_goto32(CAVE_VA + 32,
+                                 LEDPROBE_CAVE_VA if led_probe
+                                 else H2A_RESUME_VA)
     assert len(handler) == 36
 
     press = bytearray()
@@ -837,6 +854,103 @@ assert decode_call(LEDPROBE_CAVE_VA + 36,
 assert decode_call(LEDPROBE_CAVE_VA + 40,
                    bytes([LEDPROBE_FIRE_BYTES[40] & ~0x40])
                    + LEDPROBE_FIRE_BYTES[41:44]) == H2A_RESUME_VA
+
+# --serial-hello  (ch. 43 USB CDC console): the running app enumerates a
+# JieLi CDC-ACM composite (4c4a:4155); iface1 is the data plane of
+# /dev/ttyACM0 (findings/41). The port is hardware-confirmed SILENT - the
+# app never writes the bulk-IN endpoint. The cdc_write_data equivalent in
+# this image is 0x01E5BEF2 (r0 = usb_id, r1 = buf, r2 = len; findings/43
+# SS43.2): it returns 0 instantly when the USB device handle
+# [0x102F0+0x168] is NULL or the host has not opened the port
+# (bmTransceiver b[0x1AF88] gate 0x12, SET_CONTROL_LINE_STATE), else chunks
+# through usb_g_ep_write 0x01E5BDD2 (CDC bulk-IN EP, txcsr SFR pair
+# 0x1E1844/45). Safe to call from the key-handler task context (same
+# context the led-probe fired in).
+#
+# The cave (work/ch43/serial.S, pi32v2-isa as/ld at VA 0x01EA7722, 111 B,
+# ends 0x01EA7791) has two entries:
+#   serial_bt  @0x01EA7722 - reached from the BT-PTT2 cave handler tail
+#     (redirected goto32): reads the force-VFO-B flag b[gp+0xC7] LIVE,
+#     sends 'Hello BT-PTT\n' when clear or 'Hello BT-PTT2\n' when set,
+#     clears the flag (one-shot preserved), then resumes at H2A_RESUME_VA.
+#   serial_ptt @0x01EA7750 - reached from the TAIL_VFO redirect: sends
+#     'Hello\n', replays the 6 B TAIL_VFO logic (r0 = b[r4+0x77] >> 7) and
+#     falls into TAIL_B_VA. r4 = gp is LIVE at both entries; r0-r3 are dead
+#     scratch (H2A_RESUME_VA reloads r0; TAIL_B stores r0).
+# Calls use `li r3,imm + call r3` (NOT call.xl 80ff: ch. 39 lesson - the
+# sim executes it PC-relative and the vendor never emits it; li+call rN is
+# field-proven on this CPU). Strings are cave data (XIP-readable).
+# Label-by-action semantics: PTT action -> 'Hello', BT-PTT -> 'Hello
+# BT-PTT', BT-PTT2 -> 'Hello BT-PTT2'; +SPP=P remote presses ride the
+# 0x2A TX start -> 'Hello BT-PTT'; an OD press falls through TAIL_VFO ->
+# 'Hello'. Every code byte verified against the upstream oracle table
+# (ch. 34/35 MANDATORY SECOND OPINION) + jl_sim suite work/ch43/ch43_sim.sh
+# (7/7 with real stop-va hits).
+SERIAL_CAVE_VA = 0x01EA7722
+SERIAL_PTT_OFF = 0x2E
+SERIAL_CAVE_BYTES = bytes.fromhex(
+    "50ee770cc1ff7677ea01422d43200044c1ff8377ea01422e52ee773c4020c3ff"
+    "f2bee501c300c3ffe894e701d3004020c1ff7077ea014226c3fff2bee501c300"
+    "50ee470780a7c3ff565ee701d30048656c6c6f0a48656c6c6f2042542d505454"
+    "0a48656c6c6f2042542d505454320a")
+assert len(SERIAL_CAVE_BYTES) == 111
+assert SERIAL_CAVE_VA + len(SERIAL_CAVE_BYTES) <= 0x01EA7849   # cave run
+assert SERIAL_CAVE_VA + SERIAL_PTT_OFF == 0x01EA7750
+assert SERIAL_CAVE_BYTES[0:4] == bytes.fromhex("50ee770c")     # r0=b[r7+C7]
+assert SERIAL_CAVE_BYTES[0x1E:0x26] == bytes.fromhex("c3fff2bee501c300")
+assert SERIAL_CAVE_BYTES[0x38:0x40] == bytes.fromhex("c3fff2bee501c300")
+assert SERIAL_CAVE_BYTES[0x4E:0x54] == b"Hello\n"
+assert SERIAL_CAVE_BYTES[0x54:0x61] == b"Hello BT-PTT\n"
+assert SERIAL_CAVE_BYTES[0x61:0x6F] == b"Hello BT-PTT2\n"
+SERIAL_TAIL_NEW = (encode_goto32(TAIL_VFO_VA, SERIAL_CAVE_VA + SERIAL_PTT_OFF)
+                   + b"\x00\x00")
+assert len(SERIAL_TAIL_NEW) == 6
+
+# ---- ch. 43 v2: --serial-hello moved off the TX-start tail (findings/43 SS43.10)
+# v1 FIELD RESULT (SS43.7): plain 'Hello' HARDWARE-CONFIRMED (press-body /
+# TAIL_VFO context blocks SAFE); every BT-PTT / BT-PTT2 / remote +SPP=P press
+# LOCKED the radio (green TX icon, power-cycle only): the blocking cdc call
+# sat in the key-0x2A TX-start TAIL - after the mic-mux calls + TXSTART2 at
+# the RF transition. v1 cave + bt2sh handler variant are LEGACY (kept for
+# --show recognition of work/ch43_hello.bin 3331a76e); v1 must not ship.
+# v2 moves the BT emit UPSTREAM to the standby TX-start block ENTRY
+# 0x01E794A2 (`r0 = b[r7+0x47]`, 4 B hook window, fall-through entry only -
+# zero call/goto xrefs, zero pointer-table refs), resume 0x01E794A6, BEFORE
+# any mux/TX call. The cave (work/ch43/serial2.S, 123 B, ends 0x01EA779C)
+# replays the displaced load; r0 != 0 (not a TX start) resumes immediately
+# with r0 intact; r0 == 0 sends 'Hello BT-PTT(2)\n' per b[gp+0xC7] (READ, NOT
+# cleared - the stock BT-PTT2 cave handler at 0x01E794DA consumes it AFTER
+# the hook runs, one-shot VFO-B force preserved), restores r0 = 0 (the cdc
+# return value would otherwise take the stock skip branch at 0x01E794A6!) and
+# resumes. serial_ptt @+0x3A = unchanged v1 logic (proven-safe context).
+# pfcave uses the DEFAULT handler again (no bt2sh variant, no flag-clear
+# deferral). Verified: oracle decode byte-exact + jl_sim
+# work/ch43/ch43v2_sim.sh 8/8 with real stop-va hits.
+SERIAL2_HOOK_VA = 0x01E794A2
+SERIAL2_HOOK_NATIVE = bytes.fromhex("50ee7704")            # r0 = b[r7+0x47]
+SERIAL2_RESUME_VA = 0x01E794A6              # if (r0 != 0) goto 0x01E79676
+SERIAL2_CAVE_VA = 0x01EA7722
+SERIAL2_PTT_OFF = 0x3A
+SERIAL2_CAVE_BYTES = bytes.fromhex(
+    "50ee77040044c3ffa694e701d300c1ff8277ea01422d50ee773c0344c1ff8f77ea"
+    "01422e4020c3fff2bee501c30050ee7704c3ffa694e701d3004020c1ff7c77ea01"
+    "4226c3fff2bee501c30050ee470780a7c3ff565ee701d30048656c6c6f0a48656c"
+    "6c6f2042542d5054540a48656c6c6f2042542d505454320a")
+assert len(SERIAL2_CAVE_BYTES) == 123
+assert SERIAL2_CAVE_VA + len(SERIAL2_CAVE_BYTES) <= 0x01EA7849   # cave run
+assert SERIAL2_CAVE_VA + SERIAL2_PTT_OFF == 0x01EA775C
+assert SERIAL2_CAVE_BYTES[0:4] == SERIAL2_HOOK_NATIVE
+assert SERIAL2_CAVE_BYTES[0x26:0x2E] == bytes.fromhex("c3fff2bee501c300")
+assert SERIAL2_CAVE_BYTES[0x44:0x4C] == bytes.fromhex("c3fff2bee501c300")
+assert SERIAL2_CAVE_BYTES[0x5A:0x60] == b"Hello\n"
+assert SERIAL2_CAVE_BYTES[0x60:0x6D] == b"Hello BT-PTT\n"
+assert SERIAL2_CAVE_BYTES[0x6D:0x7B] == b"Hello BT-PTT2\n"
+SERIAL2_HOOK_NEW = encode_goto32(SERIAL2_HOOK_VA, SERIAL2_CAVE_VA)
+assert len(SERIAL2_HOOK_NEW) == 4
+SERIAL2_TAIL_NEW = (encode_goto32(TAIL_VFO_VA,
+                                  SERIAL2_CAVE_VA + SERIAL2_PTT_OFF)
+                    + b"\x00\x00")
+assert len(SERIAL2_TAIL_NEW) == 6
 
 # ---- ch. 37 compiled-C bind route v3 (--bind-c, findings/37 SS37.10-37.11) --
 # v1 field-FAILED (SS37.7/37.8): the joiner-addr guard could not tell WHICH
@@ -2630,7 +2744,7 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
                   incoming_redial=False, redial_bind=False,
                   redial_current=False, redial_bind2=False,
                   redial_appswap=False, led_probe=False, bind_c=False,
-                  jabra_keep=False):
+                  jabra_keep=False, serial_hello=False):
     """Return the patch table, with the `duplex` patch's target selected by
     `duplex_mode` (see DUPLEX_LABELS) and the `pflabels` multi-patch built
     for the (--PTT2, --OD-PTT) action pair (see PF_COMBO_PATCHES). The
@@ -3950,19 +4064,22 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
     }
     cave_new = _cave_images()
     cave_new_lp = _cave_images(led_probe=True)
+    cave_new_sh = _cave_images(serial_hello=True)
     patches["pfcave"] = {
         "desc": "code cave @0x%08X: BT-PTT2 TX handler + press/release helpers"
                 % CAVE_VA,
         "va": CAVE_VA,
-        "new": cave_new_lp if led_probe else cave_new,
+        "new": (cave_new_lp if led_probe else cave_new),
         "states": {"native": b"\x00" * CAVE_LEN, "bt2": cave_new,
-                   "bt2lp": cave_new_lp},
+                   "bt2lp": cave_new_lp, "bt2sh": cave_new_sh},
         "labels": {
             "native": "erased (all zero)",
             "bt2": "BT-PTT2 helper code",
             "bt2lp": "BT-PTT2 helper code + LED-probe tail redirect",
+            "bt2sh": "BT-PTT2 helper code + serial-hello v1 tail redirect "
+                     "(legacy: ch. 43 v2 uses the default handler)",
         },
-        "target": "bt2lp" if led_probe else "bt2",
+        "target": ("bt2lp" if led_probe else "bt2"),
         "ctx_va": CAVE_VA,
         "ctx_base": b"\x00" * CAVE_LEN,
         "ctx_variant": _ctx_variant_fn(CAVE_VA, CAVE_VA, b"\x00" * CAVE_LEN),
@@ -4001,6 +4118,108 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
         "ctx_variant": _ctx_variant_fn(LEDPROBE_CAVE_VA, LEDPROBE_CAVE_VA,
                                        b"\x00" * 44),
     }
+    _sh_w = len(SERIAL2_CAVE_BYTES)
+    patches["serialcave"] = {
+        "desc": "code cave @0x%08X: USB CDC 'Hello' strings on PTT/BT-PTT/"
+                "BT-PTT2 press (ch. 43 v2)" % SERIAL2_CAVE_VA,
+        "va": SERIAL2_CAVE_VA,
+        "new": SERIAL2_CAVE_BYTES if serial_hello else b"\x00" * _sh_w,
+        "states": {"native": b"\x00" * _sh_w, "serialhello": SERIAL2_CAVE_BYTES,
+                   "serialhello_v1": SERIAL_CAVE_BYTES.ljust(_sh_w, b"\x00"),
+                   # recognition only: other cave options occupy this base
+                   "ledprobe": LEDPROBE_FIRE_BYTES + b"\x00" * (_sh_w - 44),
+                   "gated": GATE_CAVE2_IMG + b"\x00" * (_sh_w - 54),
+                   "inchrdl": INCHRDL_CAVE_BYTES[:_sh_w],
+                   "inchrdlbind": INCHRDL_CAVE_BYTES_BIND[:_sh_w],
+                   "inchrdlcur": INCHRDL_CAVE_BYTES_CUR[:_sh_w],
+                   "bindc": BINDC_CAVE_BYTES[:_sh_w],
+                   "jabrakeep": JK_CAVE_BYTES[:_sh_w],
+                   "jk5legacy": JK5_LEGACY_CAVE_BYTES[:_sh_w],
+                   "jk6legacy": JK6_LEGACY_CAVE_BYTES[:_sh_w],
+                   "jk7legacy": JK7_LEGACY_CAVE_BYTES[:_sh_w],
+                   "jk8legacy": JK8_LEGACY_CAVE_BYTES[:_sh_w],
+                   "jk9legacy": JK9_LEGACY_CAVE_BYTES[:_sh_w],
+                   "jk15legacy": JK15_LEGACY_CAVE_BYTES[:_sh_w],
+                   "jk16legacy": JK16_LEGACY_CAVE_BYTES[:_sh_w],
+                   "jk17legacy": JK17_LEGACY_CAVE_BYTES[:_sh_w],
+                   "jk18legacy": JK18_LEGACY_CAVE_BYTES[:_sh_w],
+                   "r1": b"\x00" * 54 + R1_CAVE_BYTES[:_sh_w - 54],
+                   "r1b": b"\x00" * 54 + R1B_CAVE_BYTES[:_sh_w - 54]},
+        "labels": {"native": "erased (all zero)",
+                   "serialhello": "serial Hello cave v2: TX-start-hook entry "
+                                  "send 'Hello BT-PTT(2)' via 0x01E5BEF2 -> "
+                                  "resume 0x01E794A6; 'Hello' entry at "
+                                  "+0x3A -> TAIL_B",
+                   "serialhello_v1": "serial Hello cave v1 occupies this "
+                                  "window (legacy: must not ship, the "
+                                  "TX-start-tail emit locks the radio)",
+                   "ledprobe": "LED-probe fire routine occupies this window "
+                               "(mutually exclusive)",
+                   "gated": "close-gate stubs occupy this window "
+                            "(mutually exclusive)",
+                   "inchrdl": "R5 redial cave head occupies this window "
+                              "(mutually exclusive)",
+                   "inchrdlbind": "R6a redial-bind cave head occupies this "
+                                  "window (mutually exclusive)",
+                   "inchrdlcur": "R6b-R8 redial cave head occupies this "
+                                 "window (mutually exclusive)",
+                   "bindc": "ch. 37 --bind-c cave head occupies this "
+                            "window (mutually exclusive)",
+                   "jabrakeep": "ch. 39 --jabra-keep cave occupies this "
+                                "window (mutually exclusive)",
+                   "r1": "ch. 30 R1-e cave occupies this window "
+                         "(mutually exclusive)",
+                   "r1b": "ch. 30 R1-b cave occupies this window "
+                          "(mutually exclusive)"},
+        "target": "serialhello" if serial_hello else "native",
+        "ctx_va": SERIAL_CAVE_VA,
+        "ctx_base": b"\x00" * _sh_w,
+        "ctx_variant": _ctx_variant_fn(SERIAL_CAVE_VA, SERIAL_CAVE_VA,
+                                       b"\x00" * _sh_w),
+    }
+    for _sn in ("jk5legacy", "jk6legacy", "jk7legacy", "jk8legacy",
+                "jk9legacy", "jk15legacy", "jk16legacy", "jk17legacy",
+                "jk18legacy"):
+        patches["serialcave"]["labels"].setdefault(
+            _sn, "ch. 39 --jabra-keep %s cave head occupies this window "
+                 "(superseded, mutually exclusive)" % _sn.replace("legacy", ""))
+    patches["serialtail"] = {
+        "desc": "current-VFO tail @0x%08X: serial 'Hello' on plain-PTT "
+                "press (ch. 43)" % TAIL_VFO_VA,
+        "va": TAIL_VFO_VA,
+        "new": SERIAL2_TAIL_NEW if serial_hello
+               else bytes.fromhex("50ee470780a7"),
+        "states": {"stock": bytes.fromhex("50ee470780a7"),
+                   "serialhello": SERIAL2_TAIL_NEW,
+                   "serialhello_v1": SERIAL_TAIL_NEW},
+        "labels": {"stock": "r0 = b[r4+0x77] >> 7 (current VFO), falls "
+                            "into the TX-start tail",
+                   "serialhello": "goto32 serial_ptt v2 (send 'Hello\\n', "
+                                  "replay this 6 B, fall into TAIL_B)",
+                   "serialhello_v1": "goto32 serial_ptt v1 (legacy ch. 43 v1 "
+                                     "cave layout)"},
+        "target": "serialhello" if serial_hello else "stock",
+        "ctx_va": TAIL_VFO_VA,
+        "ctx_base": bytes.fromhex("50ee470780a7"),
+        "ctx_variant": _ctx_variant_fn(TAIL_VFO_VA, TAIL_VFO_VA,
+                                       bytes.fromhex("50ee470780a7")),
+    }
+    patches["serialhook"] = {
+        "desc": "standby TX-start block entry @0x%08X: serial logger hook "
+                "(ch. 43 v2)" % SERIAL2_HOOK_VA,
+        "va": SERIAL2_HOOK_VA,
+        "new": SERIAL2_HOOK_NEW if serial_hello else SERIAL2_HOOK_NATIVE,
+        "states": {"native": SERIAL2_HOOK_NATIVE,
+                   "serialhello": SERIAL2_HOOK_NEW},
+        "labels": {"native": "r0 = b[r7+0x47] (standby check)",
+                   "serialhello": "goto32 serial_hook cave (send "
+                                  "'Hello BT-PTT(2)', resume 0x01E794A6)"},
+        "target": "serialhello" if serial_hello else "native",
+        "ctx_va": SERIAL2_HOOK_VA,
+        "ctx_base": SERIAL2_HOOK_NATIVE,
+        "ctx_variant": _ctx_variant_fn(SERIAL2_HOOK_VA, SERIAL2_HOOK_VA,
+                                       SERIAL2_HOOK_NATIVE),
+    }
     sites, guards = (PF_LABEL_VARIANTS[(ptt2_action, odptt_action)]
                      if (ptt2_action, odptt_action) != ("PTT2", "OD-PTT")
                      else ([], []))
@@ -4016,6 +4235,29 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
             if c2 != (ptt2_action, odptt_action)
         ],
     }
+    # Recognition only (static): teach every sibling site whose context
+    # window overlaps the ch. 43 --serial-hello cave (0x01EA7722..0x01EA779C)
+    # so serial images pass find_app_start() and --show stays clean (same
+    # lesson as SS39.19/SS39.23: sites sharing the 0x01EA7722 run must
+    # mirror sibling states). v2 payload + legacy v1 payload both taught.
+    for _shk, _shp in (("serialhello", SERIAL2_CAVE_BYTES),
+                       ("serialhello_v1", SERIAL_CAVE_BYTES)):
+        for _shn, _shq in patches.items():
+            if _shq.get("kind") == "multi" or "ctx_va" not in _shq:
+                continue
+            _shv = _shq["ctx_va"]
+            if (_shn != "serialcave" and SERIAL_CAVE_VA <= _shv
+                    < SERIAL_CAVE_VA + len(_shp)):
+                _o = _shv - SERIAL_CAVE_VA
+                _shw = len(_shq["ctx_base"])
+                _shb = _shp[_o:_o + _shw]
+                if len(_shb) < _shw:
+                    _shb += b"\x00" * (_shw - len(_shb))
+                _shq["states"].setdefault(_shk, _shb)
+                _shq["labels"].setdefault(
+                    _shk, "ch. 43 --serial-hello%s cave occupies this "
+                          "window (mutually exclusive)"
+                          % (" v1" if _shk.endswith("_v1") else ""))
     # Recognition only (static): teach every sibling site the SUPERSEDED JK-15
     # payloads (findings/39 SS39.50/SS39.52) so images carrying the JK-15 cave
     # and tbh hook (work/ch39_jk15.bin abb18236...) still pass find_app_start()
@@ -4976,6 +5218,21 @@ def main():
     )
 
     ap.add_argument(
+        "--serial-hello",
+        dest="serial_hello",
+        action="store_true",
+        help="USB CDC LOGGER (ch. 43 v2): send 'Hello\\n' over "
+        "/dev/ttyACM0 (USB CDC ACM bulk-IN) on a plain-PTT-action press, "
+        "'Hello BT-PTT\\n' on BT-PTT and 'Hello BT-PTT2\\n' on BT-PTT2. "
+        "Calls the image's own cdc_write_data 0x01E5BEF2 from the standby "
+        "TX-start entry 0x01E794A2 (4 B goto32 hook) and the TAIL_VFO "
+        "redirect; 123 B cave @0x01EA7722; instant no-op when USB is off. "
+        "v1 FIELD-PARTIAL: plain path confirmed, the old TX-start-tail emit "
+        "locked the radio (findings/43 SS43.7); v2 UNTESTED SS43.10. "
+        "Validate: `cat /dev/ttyACM0` BEFORE pressing, then press.",
+    )
+
+    ap.add_argument(
         "--jabra-keep",
         dest="jabra_keep",
         action="store_true",
@@ -5257,16 +5514,27 @@ def main():
     if args.led_probe and (args.incoming_redial or args.incoming_mode3
                            or args.incoming_hfp or args.cmd5_target
                            or args.gate_close or args.r1_conditional_kill
-                           or args.r1_walker_kill or args.d1_target_wait):
+                           or args.r1_walker_kill or args.d1_target_wait
+                           or args.serial_hello):
         raise SystemExit(
             "--led-probe's fire routine (0x01EA7722..0x01EA774E) overlaps "
             "the gate/R1/redial cave windows; they cannot be combined."
+        )
+    if args.serial_hello and (args.led_probe or args.bind_c or args.jabra_keep
+                              or args.incoming_redial or args.incoming_mode3
+                              or args.incoming_hfp or args.cmd5_target
+                              or args.gate_close or args.r1_conditional_kill
+                              or args.r1_walker_kill or args.d1_target_wait):
+        raise SystemExit(
+            "--serial-hello's cave (0x01EA7722..0x01EA779C) overlaps the "
+            "gate/R1/R3-R8/bind-c/led-probe/jabra-keep windows; they cannot "
+            "be combined."
         )
     if args.bind_c and (args.incoming_redial or args.incoming_mode3
                         or args.incoming_hfp or args.cmd5_target
                         or args.gate_close or args.r1_conditional_kill
                         or args.r1_walker_kill or args.d1_target_wait
-                        or args.led_probe):
+                        or args.led_probe or args.serial_hello):
         raise SystemExit(
             "--bind-c shares the tbh hook 0x01E61270 and the cave run "
             "0x01EA7722..0x01EA7844 with the gate/R1/R3-R8/led-probe "
@@ -5279,7 +5547,7 @@ def main():
                             or args.r1_walker_kill or args.d1_target_wait
                             or args.led_probe or args.redial_bind
                             or args.redial_current or args.redial_bind2
-                            or args.redial_appswap):
+                            or args.redial_appswap or args.serial_hello):
         raise SystemExit(
             "--jabra-keep shares the tbh hook 0x01E61270 and the cave run "
             "0x01EA7722..0x01EA7844 with the gate/R1/R3-R8/bind-c/led-probe "
@@ -5300,7 +5568,8 @@ def main():
                             args.incoming_redial, args.redial_bind,
                             args.redial_current, args.redial_bind2,
                             args.redial_appswap, args.led_probe,
-                            args.bind_c, args.jabra_keep)
+                            args.bind_c, args.jabra_keep,
+                             args.serial_hello)
 
     raw, app, app_start = load_app(args.src)
     print("source: %s (%d bytes)" % (args.src, len(raw)))
@@ -5353,6 +5622,8 @@ def main():
         extra += " --redial-appswap (multipoint R8)"
     if args.led_probe:
         extra += " --led-probe (LED debug probe, ch. 36)"
+    if args.serial_hello:
+        extra += " --serial-hello (USB CDC serial Hello, ch. 43)"
     if args.bind_c:
         extra += " --bind-c (compiled-C bind routine, ch. 37)"
     print("configuration: --bluetooth-mode %d --PTT=%s --PTT2=%s --OD-PTT=%s%s\n"
@@ -5423,6 +5694,8 @@ def main():
         wanted += ["inchrdlcurcave"]
     if args.led_probe:
         wanted += ["ledprobefire"]
+    if args.serial_hello:
+        wanted += ["serialcave", "serialtail", "serialhook"]
     if args.bind_c:
         wanted += ["bindchook", "bindccave", "bindcdial", "inchfpbail"]
     if args.jabra_keep:
