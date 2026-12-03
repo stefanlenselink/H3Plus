@@ -988,7 +988,7 @@ assert (NORDUMP_SERIAL2_CAVE_BYTES[:0x52] == SERIAL2_CAVE_BYTES[:0x52]
 # ---- ch. 45 USB CDC debug console (--serial-console, findings/45) ----------
 # Merges findings/43 SS43.13 ideas 1+3 (full-duplex console + RAM/flash peek):
 # an ASCII front-end helper (work/ch45_console.py) frames binary commands over
-# /dev/ttyACM0; a 293 B compiled-C cave (work/ch45/, ch. 37 toolchain) answers
+# /dev/ttyACM0; a 295 B compiled-C cave (work/ch45/, ch. 37 toolchain) answers
 # them from inside the stock CDC RX scanner context.  Wire (little-endian;
 # chunks starting 0x5A stay hands-off for the stock 5A AA A5 protocol):
 #   'r' [addr:4][len:4]   -> reply raw bytes (1..0x400; RAM/XIP direct loads)
@@ -1014,18 +1014,18 @@ CONSOLE_CAVE_BYTES = bytes.fromhex(
         "80ea08005016c5ff90b30000c3ff9cece701d3006704c4ff64b40000cb4000fc"
         "2040c5ffffffdf0105ec1b20004760e0e05b06162707d70706eafcff401cc2ff"
         "9c0b0100801c42208a404026c2ff20c001001407a40700eafcffc0ff29c00100"
-        "8b40470480007604005214161e4006f80eb486f805dc60e0e00b492c118c5604"
-        "00fc0610c0ff4078ea014122118456044881118a0516488511870216f83f86f8"
-        "06e4b0ecff8350162116ffeae7ff86f8e9ef00fce76dc0ffffffdf0100ece251"
-        "4989c3ffa82711025016c300c0ff4378ea014123e793100412160116c3fff2be"
-        "e5014020c3000004094111a80a4021190a4222b0084300b8201910198000450a"
-        "004f4b0a00")
-assert len(CONSOLE_CAVE_BYTES) == 293
+        "8b40470480007604105614161e4006f832b406f825e836e86e8060e0e00b492c"
+        "c0ea22004881119105164885118e0216f83f86f806e4b0ecff8350162116c0ea"
+        "130086f813ee00fc116cc0ffffffdf0100ec0c504989c3ffa82711025016c300"
+        "c0ff4278ea01412301875604c0ff4678ea01412201815604100412160116c3ff"
+        "f2bee5014020c3000004094111a80a4021190a4222b0084300b8201910198000"
+        "4f4b0a00450a00")
+assert len(CONSOLE_CAVE_BYTES) == 295
 assert CONSOLE_CAVE_VA + len(CONSOLE_CAVE_BYTES) <= 0x01EA7849
 assert CONSOLE_CAVE_BYTES[:2] == bytes.fromhex("0516")       # rx_entry r5=r0
 assert CONSOLE_CAVE_BYTES[0x16:0x18] == bytes.fromhex("0516")  # name_entry
-assert CONSOLE_CAVE_BYTES[0x11E:0x121] == bytes.fromhex("450a00")   # "E\n"
-assert CONSOLE_CAVE_BYTES[0x121:0x125] == bytes.fromhex("4f4b0a00")  # "OK\n"
+assert CONSOLE_CAVE_BYTES[0x120:0x124] == bytes.fromhex("4f4b0a00")  # "OK\n"
+assert CONSOLE_CAVE_BYTES[0x124:0x127] == bytes.fromhex("450a00")   # "E\n"
 RXHOOK_VA = 0x01E5C0C6
 RXHOOK_NATIVE = bytes.fromhex("dce90010")   # r1 = b[sp] (u) - displaced insn
 RXHOOK_RESUME = 0x01E5C0CA                   # 04 16  r4 = r0
@@ -4617,7 +4617,7 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
         "ch. 27/30/37 legacy cave payload occupies this window "
         "(mutually exclusive)")
 
-    # ---- ch. 45 --serial-console (findings/45): the 293 B console cave owns
+    # ---- ch. 45 --serial-console (findings/45): the 295 B console cave owns
     # the whole 0x01EA7722..0x01EA7847 window.  Teach every sibling site whose
     # context window INTERSECTS it (mirror of the ch. 43/44 teach loops, the
     # SS39.19/SS39.23 lesson), then define the console's own sites.  Runs LAST
@@ -4629,11 +4629,11 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
             continue
         _csv = _csq["ctx_va"]
         _csw = len(_csq["ctx_base"])
-        if _csv >= CONSOLE_CAVE_VA + 293 or _csv + _csw <= CONSOLE_CAVE_VA:
+        if _csv >= CONSOLE_CAVE_VA + 295 or _csv + _csw <= CONSOLE_CAVE_VA:
             continue
         _o = max(0, CONSOLE_CAVE_VA - _csv)
         _seg = CONSOLE_CAVE_BYTES[max(0, _csv - CONSOLE_CAVE_VA):
-                                  min(293, _csv + _csw - CONSOLE_CAVE_VA)]
+                                  min(295, _csv + _csw - CONSOLE_CAVE_VA)]
         _csb = b"\x00" * _o + _seg
         if len(_csb) < _csw:
             _csb += b"\x00" * (_csw - len(_csb))
@@ -4645,21 +4645,21 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
                              "window (mutually exclusive)")
 
     def _cs_overlay(base, payload, cur=None):
-        """`payload` placed at `base` inside the 293 B console window
+        """`payload` placed at `base` inside the 295 B console window
         (composites build up through `cur`); payloads starting before the
         window are clipped (mirror of _nd_overlay)."""
-        b = bytearray(cur if cur is not None else b"\x00" * 293)
+        b = bytearray(cur if cur is not None else b"\x00" * 295)
         o = base - CONSOLE_CAVE_VA
-        if o >= 293:
+        if o >= 295:
             return bytes(b)
         if o < 0:
             payload = payload[-o:]
             o = 0
-        seg = payload[:293 - o]
+        seg = payload[:295 - o]
         b[o:o + len(seg)] = seg
         return bytes(b)
 
-    _cs_states = {"native": b"\x00" * 293, "serialconsole": CONSOLE_CAVE_BYTES}
+    _cs_states = {"native": b"\x00" * 295, "serialconsole": CONSOLE_CAVE_BYTES}
     _cs_labels = {"native": "erased (all zero)",
                   "serialconsole": "ch. 45 console cave (compiled C, ch. 37 "
                                    "toolchain) @0x01EA7722"}
@@ -4684,13 +4684,13 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
             ("jk16legacy", JK16_LEGACY_CAVE_BYTES),
             ("jk17legacy", JK17_LEGACY_CAVE_BYTES),
             ("jk18legacy", JK18_LEGACY_CAVE_BYTES)):
-        _cs_states[_sn] = _sp[:293].ljust(293, b"\x00")
+        _cs_states[_sn] = _sp[:295].ljust(295, b"\x00")
         _cs_labels[_sn] = ("ch. 30/37/39/43/44 %s cave occupies this window "
                            "(mutually exclusive)" % _sn)
     for _sn, _sb in (
             ("inchrdlappswap", _cs_overlay(
                 0x01EA77D0, INCHRDL_APPSWAP_BYTES,
-                INCHRDL_CAVE_BYTES.ljust(293, b"\x00"))),
+                INCHRDL_CAVE_BYTES.ljust(295, b"\x00"))),
             ("cmd5target", _cs_overlay(
                 CMD5T_CAVE_VA, CMD5T_CAVE_BYTES,
                 _cs_overlay(PRESST_CAVE_VA, PRESST_CAVE_BYTES))),
@@ -4707,18 +4707,18 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
         _cs_labels[_sn] = ("ch. 30 R-series %s cave occupies this window "
                            "(mutually exclusive)" % _sn)
     patches["concave"] = {
-        "desc": "console cave @0x%08X: ch. 45 USB CDC debug console (293 B "
+        "desc": "console cave @0x%08X: ch. 45 USB CDC debug console (295 B "
                 "compiled C, binary frames r/w/n, findings/45)"
                 % CONSOLE_CAVE_VA,
         "va": CONSOLE_CAVE_VA,
-        "new": CONSOLE_CAVE_BYTES if serial_console else b"\x00" * 293,
+        "new": CONSOLE_CAVE_BYTES if serial_console else b"\x00" * 295,
         "states": _cs_states,
         "labels": _cs_labels,
         "target": "serialconsole" if serial_console else "native",
         "ctx_va": CONSOLE_CAVE_VA,
-        "ctx_base": b"\x00" * 293,
+        "ctx_base": b"\x00" * 295,
         "ctx_variant": _ctx_variant_fn(CONSOLE_CAVE_VA, CONSOLE_CAVE_VA,
-                                       b"\x00" * 293),
+                                       b"\x00" * 295),
     }
     patches["rxhook"] = {
         "desc": "CDC RX tap @0x%08X: after cdc_read_data(0,buf,64) in the "
@@ -5605,7 +5605,7 @@ def main():
         "capture = classifier store 0x01E7EC98 (name-result events are "
         "transient - the hook captures them). TX = direct blocking "
         "cdc_write_data 0x01E5BEF2 from the usb-task context (SS43.9 "
-        "blocking-safe; bench gate T0). 293 B compiled-C cave "
+        "blocking-safe; bench gate T0). 295 B compiled-C cave "
         "@0x01EA7722 (work/ch45/, ch. 37 toolchain). Use the text "
         "front-end work/ch45_console.py (`read 1c000 44`, `write ...`, "
         "`name`). Mutually exclusive with every other cave-window option.",

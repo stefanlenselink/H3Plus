@@ -1,8 +1,13 @@
 # 45. USB CDC debug console — `--serial-console` (remote RAM peek/poke + BT-name capture)
 
-> **Status: BUILT + statically verified (oracle / jl_sim 12/12 / vendor-objdump round-trip /
-> both suites green). UNTESTED on hardware** — image `work/ch45_console.bin`
-> `baa45bc2…` staged via `work/ch45_console.sh`, field card `work/ch45_consolec.sh`.
+> **Status: v2 BUILT + statically verified (oracle / jl_sim 13/13 / vendor-objdump
+> round-trip / both suites green). UNTESTED on hardware** — image
+> `work/ch45_console.bin` `e7f4c0bf…` staged via `work/ch45_console.sh`, field card
+> `work/ch45_consolec.sh`. v1 (`baa45bc2…`) bench-ran 2026-12-03: **all frames silent,
+> radio fully healthy** — signature identical to an image without the console
+> (`§45.7`), so the console was most likely never actually flashed; v2 adds the user-
+> requested `t` liveness command (→ `"OK\n"`) and a card **Step 0** that answers which
+> image is on the radio before anything else.
 > Chains from [ch. 43](43-usb-cdc-serial-hello.md) (TX emit idiom + context rule) and
 > [ch. 44](44-cdc-nor-dump.md) (same cave window, same stage pattern).
 
@@ -94,12 +99,13 @@ hands-off for the stock protocol.
 | read | `'r'` `[addr:4]` `[len:4]` — len 1..0x400 | raw `len` bytes (RAM, SFR, or XIP flash — direct loads) |
 | write | `'w'` `[addr:4]` `[len:4]` `[data:len]` — len ≤ 55, addr < `0x01E00000` | `"OK\n"` |
 | name | `'n'` (1 byte) | 44 B capture block (below) |
+| test | `'t'` (1 byte) | `"OK\n"` — liveness test (v2, user-requested) |
 | other / invalid | | `"E\n"` |
 
 Capture block @ RAM `0x1C000` (console build owns `0x1C000..0x1C03F`):
 `name[32]` NUL-terminated `| BD_ADDR[6] @+32 | pad @+38..40 | mode @+41`; valid ⇔
-`name[0] != 0`. Error strings live in the cave: `"E\n"` @`0x01EA7840`, `"OK\n"`
-@`0x01EA7843`.
+`name[0] != 0`. Error strings live in the cave (v2 layout): `"OK\n"` @`0x01EA7842`,
+`"E\n"` @`0x01EA7846`.
 
 Watch use-case (user's goal): `read 102f0 10` repeatedly, or `read b464 1` to trace the
 routing byte; poke experiment knobs with `write`.
