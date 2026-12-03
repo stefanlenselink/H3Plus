@@ -698,6 +698,49 @@ writes are dropped by design). Full design + evidence:
 intact, cold USB-off silent no-op, replug recovers. v1 (TX-start-tail emit) locked the radio
 (§43.7) — kept only as legacy states. CDC debug-logger how-to: §43.9.**
 
+### `--nor-dump` (ch. 44 one-shot external-NOR dump over `/dev/ttyACM0`, UNTESTED)
+
+Requires `--serial-hello`. One **main-PTT press dumps the FULL external NOR** (`res_nor`,
+flash `0x100000..0x300000` = 2 MiB) once over `/dev/ttyACM0`: `NORDUMP 100000 200000\n` +
+8192 × 256 B raw chunks + `NORDUMP END\n`. One dump per boot (guard byte RAM `0x1C030`,
+cold boot re-arms). Read primitive = the app's own **`_norflash_read` @`0x01E4C386`**
+(`r0=addr, r1=buf, r2=len, r3=cache=0` direct DMA, success `r0==0`, mutex-internal; pinned
+via vendor-clang compile of SDK `norflash.c` + prologue byte-match, §44.2). Chains off the
+v2 cave: `serial_ptt`'s 8 B tail at `0x01EA7774` becomes `goto32` → 168 B nordump cave
+@`0x01EA779E` (`work/ch44/nordump.S`; v2 bytes byte-identical when the option is off).
+**★ Fire path = the plain-PTT-action press — build with `--PTT=PTT` from a STOCK base**
+(`--PTT=BT-PTT` never reaches `serial_ptt`; building from a remapped base does not revert,
+§44.4a). `cat /dev/ttyACM0` must run BEFORE the press — a closed-port press is a silent
+no-op that still consumes the once-per-boot guard. Capture + verify:
+`work/ch44_nor_capture.sh`. Verification: oracle byte-exact, jl_sim 5/5
+(`work/ch44/nordump_sim.sh`), both suites 0 failures. Image `work/ch44_nordump.bin`
+sha `405c13f2…` = stock `Dumps/dump_internal.bin` + `--bt 4 --PTT=PTT --PTT2=BT-PTT2
+--OD-PTT=PTT --conn-num=2 --no-kick --force-page-scan --force-role-keep
+--no-disconnect-13 --no-pairing-kick --serial-hello --nor-dump`; stage
+`work/ch44_nordump.sh` (5 sectors vs `work/ch43_hello2.bin`) + card
+`work/ch44_nordump_c.sh`. Full design: [findings/44](../findings/44-cdc-nor-dump.md).
+
+### `--serial-console` (ch. 45 full-duplex debug console over `/dev/ttyACM0`, UNTESTED)
+
+Standalone option (does NOT require `--serial-hello`; mutually exclusive with it and every
+other cave-window option): the firmware answers **binary frames** on the CDC port —
+`r`+addr4+len4 → raw read reply (1..0x400, RAM/XIP), `w`+addr4+len4+data → RAM write
+(≤55 B, addr < `0x01E00000`) + `OK\n`, `n` → the 44 B BT-name capture block
+(name[32] NUL | BD_ADDR[6] @32 | routing mode @41 @RAM `0x1C000`), anything else → `E\n`.
+Chunks starting `0x5A` are the stock framed protocol and stay hands-off. RX tap = 4 B hook
+@`0x01E5C0C6` in the CDC scanner right after `cdc_read_data`; name capture = classifier
+store-site hook @`0x01E7EC98` (the event buffer is transient — capture is the only way).
+TX = direct blocking `cdc_write_data` `0x01E5BEF2` from the USB-task context (bench gate T0).
+293 B compiled-C cave @`0x01EA7722` (`work/ch45/console.c`, ch. 37 toolchain). Verification:
+oracle 0 `???`, jl_sim 12/12 (`work/ch45/console_sim.sh`), vendor-objdump splice round-trip
+(`work/ch45/splice_check.py`), both suites 0 failures. Image `work/ch45_console.bin`
+sha `baa45bc2…` = S1 `work/ch32_bt_e7.bin` + `--bt 4 --PTT=BT-PTT --PTT2=BT-PTT2
+--OD-PTT=PTT --conn-num=2 --no-kick --force-page-scan --force-role-keep
+--no-disconnect-13 --no-pairing-kick --serial-console` (3 sectors `0x61000`+`0x83000`+
+`0xAC000`, 274 B); stage `work/ch45_console.sh` + card `work/ch45_consolec.sh` + host helper
+`work/ch45_console.py` (text UX: `read <addr> <len>`, `write <addr> <hexbytes>`, `name`).
+Full design: [findings/45](../findings/45-usb-cdc-debug-console.md).
+
 ## 2. Firmware patching
 
 ### 2.1 `patch_btname.py`

@@ -952,6 +952,88 @@ SERIAL2_TAIL_NEW = (encode_goto32(TAIL_VFO_VA,
                     + b"\x00\x00")
 assert len(SERIAL2_TAIL_NEW) == 6
 
+# ---- ch. 44 res_nor dump (--nor-dump, findings/44) --------------------------
+# One-shot dump of the FULL external NOR (res_nor, flash 0x100000..0x300000,
+# 2 MiB) over /dev/ttyACM0 on a MAIN-PTT press: header line, then 8192 x 256 B
+# raw chunks, then footer. Rides on --serial-hello: the v2 serial_ptt tail
+# (8 B `c3ff565ee701d300` at cave offset 0x52 = VA 0x01EA7774) is replaced by
+# a goto32 into this cave. Read primitive 0x01E4C386 = _norflash_read
+# (r0=addr, r1=buf, r2=len, r3=cache=0 direct DMA, success r0==0) - byte-
+# matched from SDK norflash.c via vendor-clang compile (findings/44 SS44.2).
+# Guard byte RAM 0x1C030 (one-shot per boot), buffer RAM 0x1C040..0x1C13F
+# (pointer-scan clean). Cave work/ch44/nordump.S: oracle-clean, jl_sim 5/5
+# (work/ch44/nordump_sim.sh). UNTESTED on hardware.
+NORDUMP_CAVE_VA = 0x01EA779E
+NORDUMP_CAVE_BYTES = bytes.fromhex(
+    "c3ff30c00100384090574021b8404020c1ff2478ea014236c3fff2bee501c300"
+    "670460e08049c5ff40c00100c6ff86c3e40147e000204016511642e000014320"
+    "c60080594020511642e00001c3fff2bee501c30043e00001cc1c4321ff1ef74b"
+    "4020c1ff3a78ea01422cc3fff2bee501c30047040481470450ee470780a7c3ff"
+    "565ee701d3004e4f5244554d5020313030303030203230303030300a4e4f5244"
+    "554d5020454e440a")
+assert len(NORDUMP_CAVE_BYTES) == 168
+assert NORDUMP_CAVE_VA + len(NORDUMP_CAVE_BYTES) <= 0x01EA7849
+# serial cave v2 + nordump chain: the serial_ptt 8 B tail becomes
+# goto32 -> NORDUMP_CAVE_VA (4 B) + 2 B zero pad.
+assert SERIAL2_CAVE_BYTES[0x52:0x5A] == bytes.fromhex("c3ff565ee701d300")
+NORDUMP_SERIAL2_CAVE_BYTES = (
+    SERIAL2_CAVE_BYTES[:0x52]
+    + encode_goto32(SERIAL2_CAVE_VA + 0x52, NORDUMP_CAVE_VA)
+    + SERIAL2_CAVE_BYTES[0x56:])
+assert len(NORDUMP_SERIAL2_CAVE_BYTES) == len(SERIAL2_CAVE_BYTES)
+assert NORDUMP_SERIAL2_CAVE_BYTES[0x52:0x56] == bytes.fromhex("c0ea1300")
+assert (NORDUMP_SERIAL2_CAVE_BYTES[:0x52] == SERIAL2_CAVE_BYTES[:0x52]
+        and NORDUMP_SERIAL2_CAVE_BYTES[0x56:] == SERIAL2_CAVE_BYTES[0x56:])
+
+# ---- ch. 45 USB CDC debug console (--serial-console, findings/45) ----------
+# Merges findings/43 SS43.13 ideas 1+3 (full-duplex console + RAM/flash peek):
+# an ASCII front-end helper (work/ch45_console.py) frames binary commands over
+# /dev/ttyACM0; a 293 B compiled-C cave (work/ch45/, ch. 37 toolchain) answers
+# them from inside the stock CDC RX scanner context.  Wire (little-endian;
+# chunks starting 0x5A stay hands-off for the stock 5A AA A5 protocol):
+#   'r' [addr:4][len:4]   -> reply raw bytes (1..0x400; RAM/XIP direct loads)
+#   'w' [addr:4][len:4][data] -> RAM/SFR write (len<=55, addr<0x01E00000) -> "OK\n"
+#   'n'                   -> 44 B name-capture block @0x1C000
+#                            (name[32] NUL | BD_ADDR[6] | pad | mode @+41)
+#   other / malformed     -> "E\n"
+# RX tap: scanner FUN_01e5c0ac @0x01E5C0C6, right after
+# `call 0x01E5BC4A  ; n = cdc_read_data(0, buf, 64)` (r0=n, r1=buf): the 4 B
+# `dc e9 00 10` (r1 = b[sp]) becomes goto32 rx_entry; the stub re-executes it
+# and resumes at 0x01E5C0CA (`04 16` r4=r0).  Name capture: classifier
+# FUN_01e7ec28 store site @0x01E7EC98 (`52 ee 54 1d` b[r5+212]=r1, the JK-3
+# site): r4=BD_ADDR, r8=len, r9=name ptr, r1=mode, r0=b[0x10E00] live - the
+# stub captures name+addr to RAM 0x1C000, restores r0/r5, replays the store
+# (cap_body already wrote b[0xB464]=mode with the stock-unconditional
+# semantics) and resumes at 0x01E7EC9C.  TX = direct blocking cdc_write_data
+# 0x01E5BEF2 (gated by handle + bmTransceiver b[0x1AF88]&0x12 -> silent no-op
+# when the host port is closed; SS43.9 lists the usb task as blocking-safe).
+# UNTESTED on hardware (findings/45); bench gate T0 = frame reply <= 1 s.
+CONSOLE_CAVE_VA = 0x01EA7722
+CONSOLE_CAVE_BYTES = bytes.fromhex(
+        "0516411680ea3f005016dce90010c3ffcac0e501d30005161316801641169216"
+        "80ea08005016c5ff90b30000c3ff9cece701d3006704c4ff64b40000cb4000fc"
+        "2040c5ffffffdf0105ec1b20004760e0e05b06162707d70706eafcff401cc2ff"
+        "9c0b0100801c42208a404026c2ff20c001001407a40700eafcffc0ff29c00100"
+        "8b40470480007604005214161e4006f80eb486f805dc60e0e00b492c118c5604"
+        "00fc0610c0ff4078ea014122118456044881118a0516488511870216f83f86f8"
+        "06e4b0ecff8350162116ffeae7ff86f8e9ef00fce76dc0ffffffdf0100ece251"
+        "4989c3ffa82711025016c300c0ff4378ea014123e793100412160116c3fff2be"
+        "e5014020c3000004094111a80a4021190a4222b0084300b8201910198000450a"
+        "004f4b0a00")
+assert len(CONSOLE_CAVE_BYTES) == 293
+assert CONSOLE_CAVE_VA + len(CONSOLE_CAVE_BYTES) <= 0x01EA7849
+assert CONSOLE_CAVE_BYTES[:2] == bytes.fromhex("0516")       # rx_entry r5=r0
+assert CONSOLE_CAVE_BYTES[0x16:0x18] == bytes.fromhex("0516")  # name_entry
+assert CONSOLE_CAVE_BYTES[0x11E:0x121] == bytes.fromhex("450a00")   # "E\n"
+assert CONSOLE_CAVE_BYTES[0x121:0x125] == bytes.fromhex("4f4b0a00")  # "OK\n"
+RXHOOK_VA = 0x01E5C0C6
+RXHOOK_NATIVE = bytes.fromhex("dce90010")   # r1 = b[sp] (u) - displaced insn
+RXHOOK_RESUME = 0x01E5C0CA                   # 04 16  r4 = r0
+RXHOOK_NEW = encode_goto32(RXHOOK_VA, CONSOLE_CAVE_VA)
+assert len(RXHOOK_NEW) == 4 and RXHOOK_NEW == bytes.fromhex("c2ea2c5b")
+NAMEHOOK_NEW = encode_goto32(0x01E7EC98, CONSOLE_CAVE_VA + 0x16)
+assert NAMEHOOK_NEW == bytes.fromhex("c1ea4e45")
+
 # ---- ch. 37 compiled-C bind route v3 (--bind-c, findings/37 SS37.10-37.11) --
 # v1 field-FAILED (SS37.7/37.8): the joiner-addr guard could not tell WHICH
 # connect-complete it was watching, so the TID-PTT's own dial-complete hit the
@@ -2744,7 +2826,8 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
                   incoming_redial=False, redial_bind=False,
                   redial_current=False, redial_bind2=False,
                   redial_appswap=False, led_probe=False, bind_c=False,
-                  jabra_keep=False, serial_hello=False):
+                  jabra_keep=False, serial_hello=False, nor_dump=False,
+           serial_console=False):
     """Return the patch table, with the `duplex` patch's target selected by
     `duplex_mode` (see DUPLEX_LABELS) and the `pflabels` multi-patch built
     for the (--PTT2, --OD-PTT) action pair (see PF_COMBO_PATCHES). The
@@ -3534,14 +3617,23 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
     patches["jkhook"] = {
         "desc": "classifier routing-byte store 0x01E7EC98 --jabra-keep "
                 "JK-18 arm/success hook (jkc)" if jabra_keep else
+                "classifier routing-byte store 0x01E7EC98 --serial-console "
+                "name-capture hook (name_entry)" if serial_console else
                 "classifier routing-byte store 0x01E7EC98 (stock)",
         "va": JK_HOOK_VA,
-        "new": JK_HOOK if jabra_keep else JK_CLS_STORE,
-        "states": {"stock": JK_CLS_STORE, "jabrakeep": JK_HOOK},
+        "new": (JK_HOOK if jabra_keep else
+                NAMEHOOK_NEW if serial_console else JK_CLS_STORE),
+        "states": {"stock": JK_CLS_STORE, "jabrakeep": JK_HOOK,
+                   "serialconsole": NAMEHOOK_NEW},
         "labels": {"stock": "stock: b[r5+212] = r1 (classifier store)",
                    "jabrakeep": "ch. 39 --jabra-keep JK-18 classifier "
-                                "hook (jkc: store replica + arm + SPP-open)"},
-        "target": "jabrakeep" if jabra_keep else "stock",
+                                "hook (jkc: store replica + arm + SPP-open)",
+                   "serialconsole": "ch. 45 --serial-console name-capture "
+                                    "hook (goto32 name_entry @0x01EA7738; "
+                                    "captures remote name+addr to 0x1C000, "
+                                    "replays the store, resume 0x01E7EC9C)"},
+        "target": ("jabrakeep" if jabra_keep else
+                   "serialconsole" if serial_console else "stock"),
         "ctx_va": JK_HOOK_VA,
         "ctx_base": JK_CLS_STORE,
         "ctx_variant": _ctx_variant_fn(JK_HOOK_VA, JK_HOOK_VA,
@@ -4123,8 +4215,10 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
         "desc": "code cave @0x%08X: USB CDC 'Hello' strings on PTT/BT-PTT/"
                 "BT-PTT2 press (ch. 43 v2)" % SERIAL2_CAVE_VA,
         "va": SERIAL2_CAVE_VA,
-        "new": SERIAL2_CAVE_BYTES if serial_hello else b"\x00" * _sh_w,
+        "new": ((NORDUMP_SERIAL2_CAVE_BYTES if nor_dump else SERIAL2_CAVE_BYTES)
+                if serial_hello else b"\x00" * _sh_w),
         "states": {"native": b"\x00" * _sh_w, "serialhello": SERIAL2_CAVE_BYTES,
+                   "serialhello_nordump": NORDUMP_SERIAL2_CAVE_BYTES,
                    "serialhello_v1": SERIAL_CAVE_BYTES.ljust(_sh_w, b"\x00"),
                    # recognition only: other cave options occupy this base
                    "ledprobe": LEDPROBE_FIRE_BYTES + b"\x00" * (_sh_w - 44),
@@ -4146,6 +4240,10 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
                    "r1": b"\x00" * 54 + R1_CAVE_BYTES[:_sh_w - 54],
                    "r1b": b"\x00" * 54 + R1B_CAVE_BYTES[:_sh_w - 54]},
         "labels": {"native": "erased (all zero)",
+                   "serialhello_nordump": "serial Hello cave v2 with "
+                                          "--nor-dump chain: serial_ptt tail "
+                                          "goto32 0x01EA779E (nordump cave); "
+                                          "all other paths identical",
                    "serialhello": "serial Hello cave v2: TX-start-hook entry "
                                   "send 'Hello BT-PTT(2)' via 0x01E5BEF2 -> "
                                   "resume 0x01E794A6; 'Hello' entry at "
@@ -4171,7 +4269,8 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
                          "(mutually exclusive)",
                    "r1b": "ch. 30 R1-b cave occupies this window "
                           "(mutually exclusive)"},
-        "target": "serialhello" if serial_hello else "native",
+        "target": ("serialhello_nordump" if (serial_hello and nor_dump)
+                   else "serialhello" if serial_hello else "native"),
         "ctx_va": SERIAL_CAVE_VA,
         "ctx_base": b"\x00" * _sh_w,
         "ctx_variant": _ctx_variant_fn(SERIAL_CAVE_VA, SERIAL_CAVE_VA,
@@ -4183,6 +4282,113 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
         patches["serialcave"]["labels"].setdefault(
             _sn, "ch. 39 --jabra-keep %s cave head occupies this window "
                  "(superseded, mutually exclusive)" % _sn.replace("legacy", ""))
+    _nd_w = len(NORDUMP_CAVE_BYTES)
+    patches["nordumpcave"] = {
+        "desc": "res_nor dump cave @0x%08X: one-shot 2 MiB external-NOR dump "
+                "over USB CDC on main-PTT press (ch. 44)" % NORDUMP_CAVE_VA,
+        "va": NORDUMP_CAVE_VA,
+        "new": NORDUMP_CAVE_BYTES if nor_dump else b"\x00" * _nd_w,
+        "states": {
+            "native": b"\x00" * _nd_w,
+            "nordump": NORDUMP_CAVE_BYTES,
+        },
+        "labels": {
+            "native": "all-zero stock free space (no --nor-dump cave)",
+            "nordump": "ch. 44 --nor-dump cave: guard RAM 0x1C030 one-shot; "
+                       "header 'NORDUMP 100000 200000\\n'; 8192x256 B via "
+                       "_norflash_read 0x01E4C386 (cache=0) + cdc 0x01E5BEF2; "
+                       "footer 'NORDUMP END\\n'; resume TAIL_B 0x01E75E56 "
+                       "(UNTESTED)",
+        },
+        "target": "nordump" if nor_dump else "native",
+        "ctx_va": NORDUMP_CAVE_VA,
+        "ctx_base": b"\x00" * _nd_w,
+        "ctx_variant": _ctx_variant_fn(NORDUMP_CAVE_VA, NORDUMP_CAVE_VA,
+                                       b"\x00" * _nd_w),
+    }
+    for _sn, _sb, _sp in (
+            ("inchrdl", SERIAL2_CAVE_VA, INCHRDL_CAVE_BYTES),
+            ("inchrdlbind", SERIAL2_CAVE_VA, INCHRDL_CAVE_BYTES_BIND),
+            ("inchrdlcur", SERIAL2_CAVE_VA, INCHRDL_CAVE_BYTES_CUR),
+            ("bindc", SERIAL2_CAVE_VA, BINDC_CAVE_BYTES),
+            ("jabrakeep", SERIAL2_CAVE_VA, JK_CAVE_BYTES),
+            ("jk5legacy", SERIAL2_CAVE_VA, JK5_LEGACY_CAVE_BYTES),
+            ("jk6legacy", SERIAL2_CAVE_VA, JK6_LEGACY_CAVE_BYTES),
+            ("jk7legacy", SERIAL2_CAVE_VA, JK7_LEGACY_CAVE_BYTES),
+            ("jk8legacy", SERIAL2_CAVE_VA, JK8_LEGACY_CAVE_BYTES),
+            ("jk9legacy", SERIAL2_CAVE_VA, JK9_LEGACY_CAVE_BYTES),
+            ("jk15legacy", SERIAL2_CAVE_VA, JK15_LEGACY_CAVE_BYTES),
+            ("jk16legacy", SERIAL2_CAVE_VA, JK16_LEGACY_CAVE_BYTES),
+            ("jk17legacy", SERIAL2_CAVE_VA, JK17_LEGACY_CAVE_BYTES),
+            ("jk18legacy", SERIAL2_CAVE_VA, JK18_LEGACY_CAVE_BYTES),
+            ("r1", SERIAL2_CAVE_VA + 54, R1_CAVE_BYTES),
+            ("r1b", SERIAL2_CAVE_VA + 54, R1B_CAVE_BYTES)):
+        _o = NORDUMP_CAVE_VA - _sb
+        if 0 <= _o < len(_sp):
+            patches["nordumpcave"]["states"].setdefault(
+                _sn, _sp[_o:_o + _nd_w].ljust(_nd_w, b"\x00"))
+            patches["nordumpcave"]["labels"].setdefault(
+                _sn, "ch. 30/37/39 %s cave overage occupies this window "
+                     "(mutually exclusive)" % _sn)
+
+    def _nd_overlay(base, payload, cur=None):
+        """`payload` placed at `base` inside the nordump window (composites
+        build up through `cur`); payloads starting before the window are
+        clipped."""
+        b = bytearray(cur if cur is not None else b"\x00" * _nd_w)
+        o = base - NORDUMP_CAVE_VA
+        if o >= _nd_w:
+            return bytes(b)
+        if o < 0:
+            payload = payload[-o:]
+            o = 0
+        seg = payload[:_nd_w - o]
+        b[o:o + len(seg)] = seg
+        return bytes(b)
+
+    # recognition only: the ch. 30 R-series tbh caves live in this window
+    for _sn, _sb in (
+            ("cmd5target", _nd_overlay(
+                CMD5T_CAVE_VA, CMD5T_CAVE_BYTES,
+                _nd_overlay(PRESST_CAVE_VA, PRESST_CAVE_BYTES))),
+            ("cmd5target+d1thunk", _nd_overlay(
+                D1_THUNK_CAVE_VA, D1_THUNK_CAVE_BYTES,
+                _nd_overlay(CMD5T_CAVE_VA, CMD5T_CAVE_BYTES,
+                            _nd_overlay(PRESST_CAVE_VA, PRESST_CAVE_BYTES)))),
+            ("d1thunk", _nd_overlay(D1_THUNK_CAVE_VA, D1_THUNK_CAVE_BYTES)),
+            ("incmode3", _nd_overlay(INCMODE3_CAVE_VA, INCMODE3_CAVE_BYTES)),
+            ("inchfp", _nd_overlay(INCHFP_CAVE_VA, INCHFP_CAVE_BYTES)),
+            ("inchrdlappswap", _nd_overlay(
+                0x01EA77D0, INCHRDL_APPSWAP_BYTES,
+                _nd_overlay(SERIAL2_CAVE_VA, INCHRDL_CAVE_BYTES)))):
+        patches["nordumpcave"]["states"].setdefault(_sn, _sb)
+        patches["nordumpcave"]["labels"].setdefault(
+            _sn, "ch. 30 R-series %s cave occupies this window "
+                 "(mutually exclusive)" % _sn)
+    # reverse direction: teach every site whose context window INTERSECTS the
+    # nordump cave to recognise it (same lesson as SS39.19/SS43: sites sharing
+    # a cave run must mirror sibling states).
+    for _shn, _shq in patches.items():
+        if _shn == "nordumpcave" or _shq.get("kind") == "multi":
+            continue
+        if "ctx_va" not in _shq:
+            continue
+        _shv = _shq["ctx_va"]
+        _shw = len(_shq["ctx_base"])
+        if _shv >= NORDUMP_CAVE_VA + _nd_w or _shv + _shw <= NORDUMP_CAVE_VA:
+            continue
+        _o = max(0, NORDUMP_CAVE_VA - _shv)
+        _seg = NORDUMP_CAVE_BYTES[max(0, _shv - NORDUMP_CAVE_VA):
+                                 min(_nd_w, _shv + _shw - NORDUMP_CAVE_VA)]
+        _shb = b"\x00" * _o + _seg
+        if len(_shb) < _shw:
+            _shb += b"\x00" * (_shw - len(_shb))
+        if _shb in (_shq["states"].get("native"), _shq["states"].get("stock")):
+            continue
+        _shq["states"].setdefault("nordump", _shb)
+        _shq["labels"].setdefault(
+            "nordump", "ch. 44 --nor-dump cave occupies this window "
+                       "(mutually exclusive)")
     patches["serialtail"] = {
         "desc": "current-VFO tail @0x%08X: serial 'Hello' on plain-PTT "
                 "press (ch. 43)" % TAIL_VFO_VA,
@@ -4241,6 +4447,7 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
     # lesson as SS39.19/SS39.23: sites sharing the 0x01EA7722 run must
     # mirror sibling states). v2 payload + legacy v1 payload both taught.
     for _shk, _shp in (("serialhello", SERIAL2_CAVE_BYTES),
+                       ("serialhello_nordump", NORDUMP_SERIAL2_CAVE_BYTES),
                        ("serialhello_v1", SERIAL_CAVE_BYTES)):
         for _shn, _shq in patches.items():
             if _shq.get("kind") == "multi" or "ctx_va" not in _shq:
@@ -4253,6 +4460,18 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
                 _shb = _shp[_o:_o + _shw]
                 if len(_shb) < _shw:
                     _shb += b"\x00" * (_shw - len(_shb))
+                if _shk == "serialhello_nordump":
+                    # the nordump cave rides at 0x01EA779E inside wider
+                    # sibling ctx windows -> composite it into the state
+                    _s = max(0, NORDUMP_CAVE_VA - _shv)
+                    _e = min(_shw, NORDUMP_CAVE_VA + _nd_w - _shv)
+                    if _s < _e:
+                        _shb = (_shb[:_s]
+                                + NORDUMP_CAVE_BYTES[_shv + _s
+                                                     - NORDUMP_CAVE_VA:
+                                                     _shv + _e
+                                                     - NORDUMP_CAVE_VA]
+                                + _shb[_e:])
                 _shq["states"].setdefault(_shk, _shb)
                 _shq["labels"].setdefault(
                     _shk, "ch. 43 --serial-hello%s cave occupies this "
@@ -4397,6 +4616,126 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
     patches["jkcave"]["labels"]["legacy"] = (
         "ch. 27/30/37 legacy cave payload occupies this window "
         "(mutually exclusive)")
+
+    # ---- ch. 45 --serial-console (findings/45): the 293 B console cave owns
+    # the whole 0x01EA7722..0x01EA7847 window.  Teach every sibling site whose
+    # context window INTERSECTS it (mirror of the ch. 43/44 teach loops, the
+    # SS39.19/SS39.23 lesson), then define the console's own sites.  Runs LAST
+    # so all sibling states above are already complete.
+    for _csn, _csq in patches.items():
+        if _csn in ("concave", "rxhook") or _csq.get("kind") == "multi":
+            continue
+        if "ctx_va" not in _csq:
+            continue
+        _csv = _csq["ctx_va"]
+        _csw = len(_csq["ctx_base"])
+        if _csv >= CONSOLE_CAVE_VA + 293 or _csv + _csw <= CONSOLE_CAVE_VA:
+            continue
+        _o = max(0, CONSOLE_CAVE_VA - _csv)
+        _seg = CONSOLE_CAVE_BYTES[max(0, _csv - CONSOLE_CAVE_VA):
+                                  min(293, _csv + _csw - CONSOLE_CAVE_VA)]
+        _csb = b"\x00" * _o + _seg
+        if len(_csb) < _csw:
+            _csb += b"\x00" * (_csw - len(_csb))
+        if _csb in (_csq["states"].get("native"), _csq["states"].get("stock")):
+            continue
+        _csq["states"].setdefault("serialconsole", _csb)
+        _csq["labels"].setdefault(
+            "serialconsole", "ch. 45 --serial-console cave occupies this "
+                             "window (mutually exclusive)")
+
+    def _cs_overlay(base, payload, cur=None):
+        """`payload` placed at `base` inside the 293 B console window
+        (composites build up through `cur`); payloads starting before the
+        window are clipped (mirror of _nd_overlay)."""
+        b = bytearray(cur if cur is not None else b"\x00" * 293)
+        o = base - CONSOLE_CAVE_VA
+        if o >= 293:
+            return bytes(b)
+        if o < 0:
+            payload = payload[-o:]
+            o = 0
+        seg = payload[:293 - o]
+        b[o:o + len(seg)] = seg
+        return bytes(b)
+
+    _cs_states = {"native": b"\x00" * 293, "serialconsole": CONSOLE_CAVE_BYTES}
+    _cs_labels = {"native": "erased (all zero)",
+                  "serialconsole": "ch. 45 console cave (compiled C, ch. 37 "
+                                   "toolchain) @0x01EA7722"}
+    for _sn, _sp in (
+            ("serialhello", SERIAL2_CAVE_BYTES),
+            ("serialhello_v1", SERIAL_CAVE_BYTES),
+            ("serialhello_nordump",
+             NORDUMP_SERIAL2_CAVE_BYTES + NORDUMP_CAVE_BYTES),
+            ("ledprobe", LEDPROBE_FIRE_BYTES),
+            ("gated", GATE_CAVE2_IMG),
+            ("inchrdl", INCHRDL_CAVE_BYTES),
+            ("inchrdlbind", INCHRDL_CAVE_BYTES_BIND),
+            ("inchrdlcur", INCHRDL_CAVE_BYTES_CUR),
+            ("bindc", BINDC_CAVE_BYTES),
+            ("jabrakeep", JK_CAVE_BYTES),
+            ("jk5legacy", JK5_LEGACY_CAVE_BYTES),
+            ("jk6legacy", JK6_LEGACY_CAVE_BYTES),
+            ("jk7legacy", JK7_LEGACY_CAVE_BYTES),
+            ("jk8legacy", JK8_LEGACY_CAVE_BYTES),
+            ("jk9legacy", JK9_LEGACY_CAVE_BYTES),
+            ("jk15legacy", JK15_LEGACY_CAVE_BYTES),
+            ("jk16legacy", JK16_LEGACY_CAVE_BYTES),
+            ("jk17legacy", JK17_LEGACY_CAVE_BYTES),
+            ("jk18legacy", JK18_LEGACY_CAVE_BYTES)):
+        _cs_states[_sn] = _sp[:293].ljust(293, b"\x00")
+        _cs_labels[_sn] = ("ch. 30/37/39/43/44 %s cave occupies this window "
+                           "(mutually exclusive)" % _sn)
+    for _sn, _sb in (
+            ("inchrdlappswap", _cs_overlay(
+                0x01EA77D0, INCHRDL_APPSWAP_BYTES,
+                INCHRDL_CAVE_BYTES.ljust(293, b"\x00"))),
+            ("cmd5target", _cs_overlay(
+                CMD5T_CAVE_VA, CMD5T_CAVE_BYTES,
+                _cs_overlay(PRESST_CAVE_VA, PRESST_CAVE_BYTES))),
+            ("cmd5target+d1thunk", _cs_overlay(
+                D1_THUNK_CAVE_VA, D1_THUNK_CAVE_BYTES,
+                _cs_overlay(CMD5T_CAVE_VA, CMD5T_CAVE_BYTES,
+                            _cs_overlay(PRESST_CAVE_VA, PRESST_CAVE_BYTES)))),
+            ("d1thunk", _cs_overlay(D1_THUNK_CAVE_VA, D1_THUNK_CAVE_BYTES)),
+            ("incmode3", _cs_overlay(INCMODE3_CAVE_VA, INCMODE3_CAVE_BYTES)),
+            ("inchfp", _cs_overlay(INCHFP_CAVE_VA, INCHFP_CAVE_BYTES)),
+            ("r1", _cs_overlay(SERIAL2_CAVE_VA + 54, R1_CAVE_BYTES)),
+            ("r1b", _cs_overlay(SERIAL2_CAVE_VA + 54, R1B_CAVE_BYTES))):
+        _cs_states[_sn] = _sb
+        _cs_labels[_sn] = ("ch. 30 R-series %s cave occupies this window "
+                           "(mutually exclusive)" % _sn)
+    patches["concave"] = {
+        "desc": "console cave @0x%08X: ch. 45 USB CDC debug console (293 B "
+                "compiled C, binary frames r/w/n, findings/45)"
+                % CONSOLE_CAVE_VA,
+        "va": CONSOLE_CAVE_VA,
+        "new": CONSOLE_CAVE_BYTES if serial_console else b"\x00" * 293,
+        "states": _cs_states,
+        "labels": _cs_labels,
+        "target": "serialconsole" if serial_console else "native",
+        "ctx_va": CONSOLE_CAVE_VA,
+        "ctx_base": b"\x00" * 293,
+        "ctx_variant": _ctx_variant_fn(CONSOLE_CAVE_VA, CONSOLE_CAVE_VA,
+                                       b"\x00" * 293),
+    }
+    patches["rxhook"] = {
+        "desc": "CDC RX tap @0x%08X: after cdc_read_data(0,buf,64) in the "
+                "stock scanner FUN_01e5c0ac (r0=n, r1=buf) - ch. 45 console "
+                "hook" % RXHOOK_VA,
+        "va": RXHOOK_VA,
+        "new": RXHOOK_NEW if serial_console else RXHOOK_NATIVE,
+        "states": {"native": RXHOOK_NATIVE, "serialconsole": RXHOOK_NEW},
+        "labels": {"native": "r1 = b[sp] (u) - magic[0] load",
+                   "serialconsole": "goto32 console rx_entry @0x01EA7722 "
+                                    "(stub replays the load, resume "
+                                    "0x01E5C0CA)"},
+        "target": "serialconsole" if serial_console else "native",
+        "ctx_va": RXHOOK_VA,
+        "ctx_base": RXHOOK_NATIVE,
+        "ctx_variant": _ctx_variant_fn(RXHOOK_VA, RXHOOK_VA, RXHOOK_NATIVE),
+    }
     return patches
 
 
@@ -5233,6 +5572,46 @@ def main():
     )
 
     ap.add_argument(
+        "--nor-dump",
+        dest="nor_dump",
+        action="store_true",
+        help="RES_NOR DUMP (ch. 44, UNTESTED): one-shot full external-NOR "
+        "dump (res_nor, flash 0x100000..0x300000 = 2 MiB) over "
+        "/dev/ttyACM0 on a MAIN-PTT press: b\"NORDUMP 100000 200000\\n\" + "
+        "8192 x 256 B raw + b\"NORDUMP END\\n\". One dump per boot (guard "
+        "byte RAM 0x1C030; re-armed by cold boot). REQUIRES --serial-hello "
+        "(chains onto its serial_ptt tail; the 'Hello\\n' prints first). "
+        "Fire path = the plain-PTT-action press: build with --PTT=PTT from a "
+        "stock base (findings/44 SS44.4a) so the main PTT triggers it. "
+        "Reads via the image's own _norflash_read 0x01E4C386 (cache=0, "
+        "mutex-internal); 168 B cave @0x01EA779E. Closed USB port = "
+        "harmless instant no-op. Capture + verify: "
+        "work/ch44_nor_capture.sh.",
+    )
+
+    ap.add_argument(
+        "--serial-console",
+        dest="serial_console",
+        action="store_true",
+        help="USB CDC DEBUG CONSOLE (ch. 45, UNTESTED): full-duplex peek/"
+        "poke console over /dev/ttyACM0 (merges findings/43 SS43.13 ideas "
+        "1+3). Binary frames on the wire (little-endian; chunks starting "
+        "0x5A stay hands-off for the stock protocol): 'r'+addr4+len4 -> "
+        "reply raw bytes (1..0x400, RAM/XIP); 'w'+addr4+len4+data -> "
+        "RAM/SFR write (len<=55, addr<0x01E00000), replies \"OK\\n\"; 'n' "
+        "-> 44 B BT-name capture block (name[32] NUL | BD_ADDR[6] | pad | "
+        "mode @+41, RAM 0x1C000); other -> \"E\\n\". RX tap = scanner "
+        "FUN_01e5c0ac @0x01E5C0C6 after cdc_read_data 0x01E5BC4A; name "
+        "capture = classifier store 0x01E7EC98 (name-result events are "
+        "transient - the hook captures them). TX = direct blocking "
+        "cdc_write_data 0x01E5BEF2 from the usb-task context (SS43.9 "
+        "blocking-safe; bench gate T0). 293 B compiled-C cave "
+        "@0x01EA7722 (work/ch45/, ch. 37 toolchain). Use the text "
+        "front-end work/ch45_console.py (`read 1c000 44`, `write ...`, "
+        "`name`). Mutually exclusive with every other cave-window option.",
+    )
+
+    ap.add_argument(
         "--jabra-keep",
         dest="jabra_keep",
         action="store_true",
@@ -5530,6 +5909,19 @@ def main():
             "gate/R1/R3-R8/bind-c/led-probe/jabra-keep windows; they cannot "
             "be combined."
         )
+    if args.nor_dump and not args.serial_hello:
+        raise SystemExit(
+            "--nor-dump chains onto the --serial-hello cave's serial_ptt "
+            "tail; pass --serial-hello too."
+        )
+    if args.nor_dump and (args.redial_appswap or args.redial_bind
+                          or args.redial_current or args.redial_bind2
+                          or args.incoming_redial or args.incoming_mode3
+                          or args.incoming_hfp):
+        raise SystemExit(
+            "--nor-dump's cave (0x01EA779E..0x01EA7846) overlaps the "
+            "R5-R8 redial/appswap cave windows; they cannot be combined."
+        )
     if args.bind_c and (args.incoming_redial or args.incoming_mode3
                         or args.incoming_hfp or args.cmd5_target
                         or args.gate_close or args.r1_conditional_kill
@@ -5553,6 +5945,23 @@ def main():
             "0x01EA7722..0x01EA7844 with the gate/R1/R3-R8/bind-c/led-probe "
             "options; they cannot be combined."
         )
+    if args.serial_console and (args.serial_hello or args.nor_dump
+                                or args.led_probe or args.bind_c
+                                or args.jabra_keep or args.incoming_redial
+                                or args.incoming_mode3 or args.incoming_hfp
+                                or args.cmd5_target or args.gate_close
+                                or args.r1_conditional_kill
+                                or args.r1_walker_kill
+                                or args.d1_target_wait or args.redial_bind
+                                or args.redial_current
+                                or args.redial_bind2
+                                or args.redial_appswap):
+        raise SystemExit(
+            "--serial-console's cave (0x01EA7722..0x01EA7847) and "
+            "classifier hook 0x01E7EC98 overlap the hello/nor-dump/gate/R1/"
+            "R3-R8/bind-c/led-probe/jabra-keep windows; they cannot be "
+            "combined."
+        )
 
     PATCHES = build_patches(args.bluetooth_mode, a7, a8, args.conn_num,
                             args.no_kick, args.force_page_scan,
@@ -5569,7 +5978,8 @@ def main():
                             args.redial_current, args.redial_bind2,
                             args.redial_appswap, args.led_probe,
                             args.bind_c, args.jabra_keep,
-                             args.serial_hello)
+                             args.serial_hello, args.nor_dump,
+                             args.serial_console)
 
     raw, app, app_start = load_app(args.src)
     print("source: %s (%d bytes)" % (args.src, len(raw)))
@@ -5624,6 +6034,10 @@ def main():
         extra += " --led-probe (LED debug probe, ch. 36)"
     if args.serial_hello:
         extra += " --serial-hello (USB CDC serial Hello, ch. 43)"
+    if args.nor_dump:
+        extra += " --nor-dump (res_nor dump on PTT, ch. 44)"
+    if args.serial_console:
+        extra += " --serial-console (USB CDC debug console, ch. 45)"
     if args.bind_c:
         extra += " --bind-c (compiled-C bind routine, ch. 37)"
     print("configuration: --bluetooth-mode %d --PTT=%s --PTT2=%s --OD-PTT=%s%s\n"
@@ -5696,6 +6110,10 @@ def main():
         wanted += ["ledprobefire"]
     if args.serial_hello:
         wanted += ["serialcave", "serialtail", "serialhook"]
+    if args.nor_dump:
+        wanted += ["nordumpcave"]
+    if args.serial_console:
+        wanted += ["concave", "rxhook", "jkhook"]
     if args.bind_c:
         wanted += ["bindchook", "bindccave", "bindcdial", "inchfpbail"]
     if args.jabra_keep:
