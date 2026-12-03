@@ -669,29 +669,34 @@ jl_sim 23/23 (`work/ch39/jk9_sim.sh`), suites 0/0; image `work/ch39_jk9.bin`
 THE decisive probe, S5 = RX-in-Jabra target — bind within ~1 s of landing)
 UNTESTED — verdict → §39.34; radio on JK-8 `88c0c050…`.**
 
-### `--serial-hello` (ch. 43 press-to-print over `/dev/ttyACM0`, FIELD-PARTIAL 2026-12-02)
+### `--serial-hello` (ch. 43 press-to-print over `/dev/ttyACM0`, v2 HARDWARE-CONFIRMED 2026-12-02)
 
 Sends one line over the running app's USB CDC-ACM port (`/dev/ttyACM0`, ch. 41) on each PTT
 press: action `PTT` → `Hello`, `BT-PTT` → `Hello BT-PTT` (incl. `+SPP=P` remote presses),
 `BT-PTT2` → `Hello BT-PTT2`, OD-press with action `PTT` → `Hello`. TX primitive = the app's
 own **`cdc_write_data`-equivalent @`0x01E5BEF2`** (`usb_id=0`, buf, len; gates device handle
 `[0x102F0+0x168]` + `bmTransceiver` `b[0x1AF88]&0x12` = host has the port open → silent safe
-no-op otherwise; chunks through `usb_g_ep_write` @`0x01E5BDD2`). Implementation: 111 B cave
-@`0x01EA7722` (`work/ch43/serial.S`, hand-assembled with the upstream `pi32v2isa` assembler;
-`li rN`+`call rN`, never `call.xl`) entered two ways — BT-PTT2 handler tail redirect (flag
-`b[r7+0xC7]` read BEFORE clearing, one-shot preserved) and `TAIL_VFO` @`0x01E75E50` 6 B
-redirect + replay into `TAIL_B`. Requires a BT-PTT2 action; mutually exclusive with
+no-op otherwise; chunks through `usb_g_ep_write` @`0x01E5BDD2`). **v2 (current):** 123 B cave
+@`0x01EA7722` (`work/ch43/serial2.S`, hand-assembled with the upstream `pi32v2isa` assembler;
+`li rN`+`call rN`, never `call.xl`) entered two ways — standby TX-start entry hook
+`0x01E794A2` (4 B `r0 = b[r7+0x47]` → `goto32` cave, resume `0x01E794A6`; force-VFO-B flag
+READ, not cleared — the stock handler still consumes it) and `TAIL_VFO` @`0x01E75E50` 6 B
+redirect + replay into `TAIL_B`. Sites `serialhook`/`serialcave`/`serialtail`; v1 payloads
+kept as legacy states (`serialhello_v1`, `bt2sh`) so v1 images still `--show` clean. No
+BT-PTT2 action required (v2 needs no handler variant; the `Hello BT-PTT2` label only fires
+with one); mutually exclusive with
 `--led-probe`/`--bind-c`/`--jabra-keep`/`--incoming-*`/`--redial-*`/`--cmd5-target`/
 `--gate-close`/`--r1-*`/`--d1-target-wait` (shared cave run). Verification: upstream oracle
-byte-exact, jl_sim 7/7 stop-va (`work/ch43/ch43_sim.sh`), vendor objdump on the spliced image
-exact, both suites 0 failures. Image `work/ch43_hello.bin` sha `3331a76e…` = S1 + 141 B over
-sectors `0x07A000`+`0x0AC000`, uboot equal; stage `work/ch43_hello.sh` + card
-`work/ch43_hello_c.sh`. **`cat /dev/ttyACM0` must be running BEFORE the press** (closed-port
+byte-exact, jl_sim 8/8 stop-va (`work/ch43/ch43v2_sim.sh`), vendor objdump on the spliced image
+exact, both suites 0 failures. Image `work/ch43_hello2.bin` sha `8d73c0e0…` = S1 + 127 B over
+sectors `0x07A000`+`0x07E000`+`0x0AC000`, uboot equal; stage `work/ch43_hello2.sh` + card
+`work/ch43_hello2_c.sh`. **`cat /dev/ttyACM0` must be running BEFORE the press** (closed-port
 writes are dropped by design). Full design + evidence:
-[findings/43](../findings/43-usb-cdc-serial-hello.md). **FIELD 2026-12-02 = PARTIAL: the plain
-`Hello` path is hardware-confirmed; BT-PTT/BT-PTT2/remote presses HANG the radio — the cdc call
-blocks and the key-0x2A TX-start context must not block (§43.7). v1 must not ship; v2 = emit
-from the press-body context / deferred pending-byte drain. CDC debug-logger how-to: §43.9.**
+[findings/43](../findings/43-usb-cdc-serial-hello.md). **v2 FIELD 2026-12-02 = PASS
+(hardware-confirmed, §43.11): all four paths print — PTT `Hello`, BT-PTT/BT-PTT2/remote
+`Hello BT-PTT(2)` — one clean line per press, zero locks, TX audio + one-shot VFO-B force
+intact, cold USB-off silent no-op, replug recovers. v1 (TX-start-tail emit) locked the radio
+(§43.7) — kept only as legacy states. CDC debug-logger how-to: §43.9.**
 
 ## 2. Firmware patching
 

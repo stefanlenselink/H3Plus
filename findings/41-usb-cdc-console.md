@@ -131,3 +131,15 @@ reader calling `FUN_01e4caf0`/`FUN_01e4c386(0x100000 + off)` and streaming out o
 * The `usb_wr_freq_task` / `usb_update2.bin` pair confirms a working **USB write path into the
   app**, which is the mechanism any future reader (route 3) would ride on.
 * The maxpacket-clamp + unbound iface 1 is a concrete, cheap next experiment (route 1).
+
+## §41.7 RESOLVED 2026-12-02 — route 3 is live ([ch. 43](43-usb-cdc-serial-hello.md))
+
+Route 3's patched-CDC-writer machinery now exists and is **hardware-confirmed**: the patcher's
+`--serial-hello` v2 prints `Hello` / `Hello BT-PTT` / `Hello BT-PTT2` on the PTT keys over
+`/dev/ttyACM0` (image `work/ch43_hello2.bin` `8d73c0e0…`, §43.11 PASS). The TX primitive is the
+app's own `cdc_write_data`-equivalent @`0x01E5BEF2` (§43.2) and the debug-logger how-to — emit
+idiom, host side, and the hardware-confirmed CONTEXT RULE (never call from the RF TX-start tail) —
+is **§43.9**. The "silent" verdict stands for the stock firmware and is now explained: the RX side
+is a framed binary config protocol (magic `5A AA A5`, 6 opcodes `0x22..0x27`, checksummed —
+the programming-cable family), not a text console (§43.12). Route 2 toward `res_nor` via this port
+(§43.13 idea 2: patched reader streaming over the proven TX idiom) remains open.

@@ -8,12 +8,13 @@ BT-PTT button and send 'Hello BT-PTT2' when pressing the BT-PTT2 button. The ope
 this firmware will be validated on the Linux side by cat /dev/ttyACM0 and pressing the button
 should read the texts."*
 
-**STATUS: v1 BUILT + FIELD-RUN 2026-12-02 = PARTIAL — the plain-PTT path is HARDWARE-CONFIRMED
-(`Hello` prints, one clean line per press, replug-safe) but every BT-PTT / BT-PTT2 /
-remote-`+SPP=P` press **hangs the radio** (green TX icon, UI locked, power-cycle only) — §43.7.
-v1 must not ship. v2 BUILT 2026-12-02 (hook moved to the standby TX-start entry — §43.10):
-statically verified (oracle / jl_sim 8/8 / vendor objdump / both suites green / `--show` sweep),
-**UNTESTED in the field — verdict → §43.11**. Logger usage guide: **§43.9**.**
+**STATUS: v2 HARDWARE-CONFIRMED 2026-12-02 — `--serial-hello` works on ALL FOUR paths
+(PTT→`Hello`, BT-PTT→`Hello BT-PTT`, BT-PTT2→`Hello BT-PTT2`, remote TID-PTT→`Hello BT-PTT`),
+one clean line per press, ZERO radio locks, TX audio + one-shot VFO-B force intact, cold
+USB-off = silent safe no-op, replug recovers — §43.11. Image `work/ch43_hello2.bin`
+`8d73c0e0…` (currently on the radio). v1 (`work/ch43_hello.bin` `3331a76e…`) FIELD-PARTIAL —
+its BT emit ran in the TX-start tail and locked the radio (§43.7); v1 must not ship.
+Logger usage guide: **§43.9**. Stock-CDC (what the OEM firmware itself sends/accepts): **§43.12**.**
 
 ---
 
@@ -179,7 +180,9 @@ RAM pending byte set by the hook, drained by a periodic safe hook (app 100 ms po
 |---|---|---|---|---|
 | ch43 build | 2026-12-02 | `work/ch43_hello.bin` `3331a76e…` | S1 + `--serial-hello` (141 B, 2 sectors) | static PASS (oracle/sim 7/7/objdump/suites 0-0) |
 | ch43 card | 2026-12-02 | `work/ch43_hello.bin` `3331a76e…` | field run (`work/logs/ch43_HELLO_card_20261202_201403.log`) | **PARTIAL**: plain `Hello` PASS (7 clean lines, one/press, replug OK, USB-off safe); BT-PTT/BT-PTT2/TID-PTT TX-start cdc call = radio LOCK + green TX icon, power-cycle; zero BT bytes → §43.7 |
-| ch43 v2 build | 2026-12-02 | `work/ch43_hello2.bin` `8d73c0e0…` | S1 + `--serial-hello` v2 (127 B, 3 sectors `0x07A000`+`0x07E000`+`0x0AC000`) | static PASS (oracle / jl_sim 8/8 / vendor objdump / suites 0-0 / `--show` sweep 4 images); **UNTESTED** → §43.11 |
+| ch43 v2 build | 2026-12-02 | `work/ch43_hello2.bin` `8d73c0e0…` | S1 + `--serial-hello` v2 (127 B, 3 sectors `0x07A000`+`0x07E000`+`0x0AC000`) | static PASS (oracle / jl_sim 8/8 / vendor objdump / suites 0-0 / `--show` sweep 4 images) |
+| ch43v2 card | 2026-12-02 | `work/ch43_hello2.bin` `8d73c0e0…` | field run (`work/logs/ch43v2_HELLO_card_20261202_231448.log`) | **PASS** — T1 y/y · T2 y/y · T3 y · T4 y/y · T5 y · T6 y · T7 y · T8a y/T8b y · C5 y · R1-R4 y (R4 = as on S1, known limitation) — all four paths print, zero locks → §43.11 |
+| §43.12 stock-CDC static pass | 2026-12-02 | stock v50 `work/app_dec.bin` | static analysis (vendor objdump) | TX silent (HW-confirmed ch. 41) + RX framed protocol decoded: magic `5A AA A5`, BE len, 6 cmds `0x22..0x27`, checksum `0x01E50BA0`, dispatcher `0x01E5BFA0`, scanner `0x01E5C0C2`, accum RAM `0x118C0` → §43.12; ideas register §43.13 |
 
 ## §43.9 Using `/dev/ttyACM0` as a debug logger
 
@@ -215,11 +218,14 @@ cat /dev/ttyACM0          # start BEFORE the events you want to capture
 - Membership in `dialout` avoids sudo. Unplug/replug re-enumerates and recovers (field C7).
 - USB detached / radio USB-off = safe no-op via the device-handle gate `[0x102F0+0x168] == 0`.
 
-**CONTEXT RULE (hardware-confirmed §43.7):** call `0x01E5BEF2` ONLY from blocking-safe task
-contexts. Proven SAFE: key-press / PF-executor context (the plain-`Hello` path). Proven UNSAFE:
-the key-0x2A TX-start handler tail at the RF transition — `os_mutex_pend` + txcsr waits there
-lock the radio (green TX icon, power-cycle only). When the event you want to log can only fire
-in an unsafe context, defer it:
+**CONTEXT RULE (hardware-confirmed §43.7 + §43.11):** call `0x01E5BEF2` ONLY from blocking-safe
+task contexts. Proven SAFE: key-press / PF-executor context (the plain-`Hello` path) **and** the
+standby TX-start block entry `0x01E794A2` (v2: BT-PTT/BT-PTT2/remote presses print every time,
+zero locks, TX audio unaffected — §43.11). This entry runs in the app key/UI task BEFORE the
+mic-mux/TXSTART2 critical section, so it is the recommended BT-side emit point. Proven UNSAFE:
+the key-0x2A TX-start **handler tail** at the RF transition (`H2A_TRAMP` `0x01E794DA` downstream)
+— `os_mutex_pend` + txcsr waits there lock the radio (green TX icon, power-cycle only, §43.7).
+When the event you want to log can only fire in an unsafe context, defer it:
 
 ```asm
     /* unsafe context: just stamp a pending byte (non-blocking) */
@@ -288,10 +294,100 @@ both suites 0 failures; `--show` clean on S1 / v1 / v2 / e7ref.
 (T1 DECISIVE = BT-PTT press prints AND does not lock; T2-T9 label/remote/audio/one-shot/
 USB-off-cold/replug gates; R1-R4 regressions).
 
-**STATUS: UNTESTED in the field** — the whole v2 premise (standby-entry context is
-blocking-safe while the TX-start tail is not) is a hardware hypothesis. Verdict → §43.11.
+**STATUS: HARDWARE-CONFIRMED 2026-12-02** — the v2 premise (standby-entry context is
+blocking-safe while the TX-start tail is not) holds on hardware. Verdict: §43.11.
 
 ## §43.11 v2 field verdict
 
-**PENDING** — radio currently holds v1 `work/ch43_hello.bin` `3331a76e…` (BT-PTT broken on
-it); flash `sudo bash work/ch43_hello2.sh`, then run `bash work/ch43_hello2_c.sh`.
+**PASS — HARDWARE-CONFIRMED 2026-12-02** (`work/ch43_hello2.bin` `8d73c0e0…`, card log
+`work/logs/ch43v2_HELLO_card_20261202_231448.log`). Every gate green:
+
+| gate | result |
+|---|---|
+| T1 main PTT (BT-PTT action) | `Hello BT-PTT` printed, radio alive — **the v1 lock is GONE** |
+| T2 PTT2 (BT-PTT2 action) | `Hello BT-PTT2` printed, alive |
+| T3 OD / plain action | `Hello` printed |
+| T4 remote TID-PTT press (`+SPP=P`) | `Hello BT-PTT` printed, alive |
+| T5 3 quick presses | exactly one line per press, no doubles/misses |
+| T6 TX audio on the BT-PTT path | normal (voice goes out) |
+| T7 one-shot VFO-B force (BT-PTT2) | intact — forced once, next TX back on original VFO |
+| T8 cold boot without USB, presses | fine, no lock (silent no-op, handle gate) |
+| T8b replug + `cat` | text flows again |
+| C5 capture | 117 B, clean ASCII lines, zero garbage |
+| R1-R3 regressions | pairing, BT-PTT2 headset audio, normal PTT — all y |
+| R4 two-device (Jabra + TID-PTT) | behaves as on S1 — the known single-audio-bind limitation, **not** a v2 regression (two-device effort parked, §39) |
+
+The task goal is fully met: `cat /dev/ttyACM0` + button press = the three texts, on all four
+press paths, with no side effects. The context rule (§43.9) is confirmed as the v1 root cause:
+same emit, moved from the TX-start tail (locked) to the standby TX-start entry (clean).
+
+## §43.12 What the STOCK firmware does on `/dev/ttyACM0` (2026-12-02)
+
+Answer to "what is written / which commands are accepted" — static decode of stock v50
+(`work/app_dec.bin`, vendor objdump) against the ch. 41 hardware baseline.
+
+**TX (radio → host): the stock app writes NOTHING in normal operation — HARDWARE-CONFIRMED
+(ch. 41: 0 bytes idle, no reply to ASCII/AT probes, pyusb bulk-IN timeouts).** The only two
+stock callers of the CDC writer `0x01E5BEF2` are both inside the framed protocol below
+(`0x01E5E8EE` = framed response writer; `0x01E70F76` = tiny byte/callback shim), so outside a
+host-started protocol session the port is mute. **There is no text console, no AT parser, no
+printf-style debug output anywhere in the app.**
+
+**RX (host → radio): a binary framed config/programming protocol, fully decoded (static):**
+
+| piece | VA / value |
+|---|---|
+| frame scanner | `0x01E5C0C2` — reads USB into a malloc'd window, scans the accumulator for the magic, compacts partial frames |
+| accumulator buffer | RAM `0x118C0` (= `[0x102F0+5584]`) |
+| frame magic | bytes `5A AA A5` at frame offset 0..2 |
+| frame length | big-endian u16 at offset +3/+4 (payload len; total = len+5) |
+| checksum | over the payload, fn `0x01E50BA0` — mismatch ⇒ frame dropped |
+| command byte | offset +8, accepted range `0x22..0x27` — **exactly 6 commands** (`tbb` table `0x01E5BFF4`) |
+| param byte | offset +9; each case stores it into a config-struct field (`+4/+40/+64/+76` seen) |
+| dispatcher | `0x01E5BFA0` (validate + `tbb` case jump) |
+| response | framed ACK via `0x01E5BF6A` (same `5A AA A5` writer family), resp cmd bytes `0x24/0x25/0x26/0x27/0x0B`; error ⇒ resp `0xFF` |
+
+This is the JieLi USB programming-cable family — the same world as `usb_wr_freq_task`
+(`FUN_01e71734`, request-block magic `0xfa58`, create `0x01E71C84`): frequency/device writes.
+It explains the ch. 41 silence exactly: ASCII/AT probes fail the magic and checksum and are
+dropped without any reply. Unknowns left open (not needed for the verdict): exact semantics of
+each opcode `0x22..0x27` (config-field writes, likely frequency/cal), the checksum algorithm,
+frame layout beyond +9. `rcsp_task` (the BT-side JieLi control protocol) is unrelated to CDC
+and still undecoded.
+
+## §43.13 What else can the ttyACM0 be used for — ideas register
+
+Ideas only; nothing here is built or authorized. Every TX idea rides the hardware-proven
+logger idiom (§43.9); every RX idea needs a cave parser (new patch work).
+
+1. **Full-duplex debug console (recommended next step).** RX: hook the stock scanner/dispatcher
+   path (or read the bulk-OUT EP from the usb task context) with a cave line-parser; TX:
+   `0x01E5BEF2` from the usb task (blocking-safe by the §43.9 rule — same task that already
+   blocks in `cdc_write_data`). Gives `echo cmd > /dev/ttyACM0` → response. Budget: cave window
+   `0x01EA76DE..0x01EA7849` shared with the option family (one occupant per build).
+2. **`res_nor` dump — the first-ever view of the external NOR.** The app reads its own flash
+   through the SFC; a peek command (dump VA range as hex lines over CDC) would for the first
+   time expose flash `[0x100000, 0x300000)` — the `res_nor` volume (tone files, resources,
+   ch. 40) that the 1-MiB-masked uboot can never reach. Highest unique value of all ideas.
+3. **RAM/flash peek (`dump <addr> <len>`)** — same machinery as (2), also covers RAM: live
+   values of `0x102F0`, conn records, routing byte — the two-device effort's missing
+   observability (§39 telemetry wish).
+4. **JLFS directory listing** — the app has the fs APIs (`tools/jl_jlfs.py` knows the on-flash
+   format); a console command could list `storage/res_nor/C/tone/...` and confirm §40.12's
+   tone-file model on the live device.
+5. **Event telemetry stream** — BT connect/disconnect, TX start/stop, menu, squelch as log
+   lines using the proven emit points; zero RX needed; each event = 4-8 B cave stub at a
+   safe context + the §43.9 idiom.
+6. **Private coexisting protocol** — extend the `5A AA A5` framing with our own opcodes
+   (e.g. `0x40+`): stock cable tooling keeps working, our host scripts get a binary channel
+   (framing/checksum code already in silicon).
+7. **Debugger-lite** — pending-command byte + drain in the usb task; breakpoints = emit +
+   bounded halt-loop. Technically plausible, operationally risky (watchdog, RF timing); bench
+   territory only.
+8. **Remote code execution** — trivially follows from any RX parser (jump into a RAM buffer).
+   NOT recommended: bypasses every safety property this project holds dear (uboot brick rule,
+   propose-don't-flash). Listed for completeness; treat as last resort.
+
+Constraint that applies to all: the §43.9 CONTEXT RULE — `0x01E5BEF2` may block; emit only
+from blocking-safe task contexts (proven: key-press/PF executor, standby TX-start entry
+`0x01E794A2`, usb task; forbidden: the RF TX-start tail).
