@@ -720,26 +720,39 @@ sha `405c13f2…` = stock `Dumps/dump_internal.bin` + `--bt 4 --PTT=PTT --PTT2=B
 `work/ch44_nordump.sh` (5 sectors vs `work/ch43_hello2.bin`) + card
 `work/ch44_nordump_c.sh`. Full design: [findings/44](../findings/44-cdc-nor-dump.md).
 
-### `--serial-console` (ch. 45 full-duplex debug console over `/dev/ttyACM0`, UNTESTED)
+### `--serial-console` (ch. 45 full-duplex debug console over `/dev/ttyACM0`, v3b FIELD-PASSED 2026-12-04 — the console WORKS)
 
 Standalone option (does NOT require `--serial-hello`; mutually exclusive with it and every
 other cave-window option): the firmware answers **binary frames** on the CDC port —
-`r`+addr4+len4 → raw read reply (1..0x400, RAM/XIP), `w`+addr4+len4+data → RAM write
-(≤55 B, addr < `0x01E00000`) + `OK\n`, `n` → the 44 B BT-name capture block
-(name[32] NUL | BD_ADDR[6] @32 | routing mode @41 @RAM `0x1C000`), anything else → `E\n`.
-Chunks starting `0x5A` are the stock framed protocol and stay hands-off. RX tap = 4 B hook
-@`0x01E5C0C6` in the CDC scanner right after `cdc_read_data`; name capture = classifier
+`r`+addr4+len4 → raw read reply (1..0x400, RAM/XIP), `n` → the 44 B BT-name capture block
+(name[32] NUL | BD_ADDR[6] @32 | routing mode @41 @RAM `0x1C000`), `t` → `OK\n` liveness,
+anything else → `E\n`. Chunks starting `0x5A` are the stock framed protocol and stay
+hands-off. **v3 RX taps BOTH receive paths: scanner hook @`0x01E5C0C6` + LIVE polling-loop
+hook @`0x01E717D4`** — normal USB mode installs a notification callback and reads via the
+polling-loop task `FUN_01e71734` (`cdc_read_data` @`0x01E717D0`), the scanner is never
+invoked; that was the v2 all-silence root cause (§45.1d). **v3 field 2026-12-04: FIRST
+console reply ever (`test` → "console alive") — but exactly ONE command per boot: the
+stub's `r7` stash clobbered the loop's flag pointer (§45.1e).** The `w` (write) frame was
+DROPPED in v3 to pay for the second tap inside the 295 B cave. Name capture = classifier
 store-site hook @`0x01E7EC98` (the event buffer is transient — capture is the only way).
-TX = direct blocking `cdc_write_data` `0x01E5BEF2` from the USB-task context (bench gate T0).
-293 B compiled-C cave @`0x01EA7722` (`work/ch45/console.c`, ch. 37 toolchain). Verification:
-oracle 0 `???`, jl_sim 12/12 (`work/ch45/console_sim.sh`), vendor-objdump splice round-trip
-(`work/ch45/splice_check.py`), both suites 0 failures. Image `work/ch45_console.bin`
-sha `baa45bc2…` = S1 `work/ch32_bt_e7.bin` + `--bt 4 --PTT=BT-PTT --PTT2=BT-PTT2
+TX = direct blocking `cdc_write_data` `0x01E5BEF2` from the polling-task context
+(hello2-proven-safe class — v3's first reply confirmed the context live). **v3b** stashes
+`n` in `r8` and jumps consumed frames straight back to the loop head `0x01E717AC`,
+skipping the stock 5AAA5 processor `0x01E716CC`. 293 B compiled-C cave @`0x01EA7722`
+(`work/ch45/console.c`, ch. 37 toolchain; `bash work/ch45/build.sh`). Verification:
+oracle 0 `???`, jl_sim 16/16 (`work/ch45/console_sim.sh`, incl. C17/C18 r7/r4/r6
+preservation regression gates), vendor-objdump splice round-trip (`work/ch45/splice_check.py`,
+4 regions 0 bad), both suites 0 failures. Image `work/ch45_console.bin`
+sha `b0f04024…` = S1 `work/ch32_bt_e7.bin` + `--bt 4 --PTT=BT-PTT --PTT2=BT-PTT2
 --OD-PTT=PTT --conn-num=2 --no-kick --force-page-scan --force-role-keep
---no-disconnect-13 --no-pairing-kick --serial-console` (3 sectors `0x61000`+`0x83000`+
-`0xAC000`, 274 B); stage `work/ch45_console.sh` + card `work/ch45_consolec.sh` + host helper
-`work/ch45_console.py` (text UX: `read <addr> <len>`, `write <addr> <hexbytes>`, `name`).
-Full design: [findings/45](../findings/45-usb-cdc-debug-console.md).
+--no-disconnect-13 --no-pairing-kick --serial-console` (4 sectors `0x61000`+`0x76000`+
+`0x83000`+`0xAC000`, 279 B); stage `work/ch45_console.sh` + card `work/ch45_consolec.sh`
+(T0 = `test` TWICE — T0t + T0t2) + host helper `work/ch45_console.py` (text UX: `read <addr> <len>`,
+`name`, `test`, `raw`; refuses reads outside RAM `<0x55000`/XIP unless `CH45_FORCE=1` — an unmapped
+read faults the CPU, hardware-confirmed by the v3b-run card bug). **v3b field 2026-12-04: T0t+T0t2
+double reply ⇒ multi-command console operational; T3 name-capture: fresh pairing AND auto-reconnect
+both fire no name-result (incoming joins never classify, §30.14.19) — decisive retest =
+radio-dial + `read b464 1` discriminator).** Full design: [findings/45](../findings/45-usb-cdc-debug-console.md).
 
 ## 2. Firmware patching
 
