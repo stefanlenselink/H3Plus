@@ -698,27 +698,57 @@ writes are dropped by design). Full design + evidence:
 intact, cold USB-off silent no-op, replug recovers. v1 (TX-start-tail emit) locked the radio
 (§43.7) — kept only as legacy states. CDC debug-logger how-to: §43.9.**
 
-### `--nor-dump` (ch. 44 one-shot external-NOR dump over `/dev/ttyACM0`, UNTESTED)
+### `--nor-dump` (ch. 44 external-NOR dump over `/dev/ttyACM0`; v7 STATE-BLOCK PROBE UNTESTED)
 
-Requires `--serial-hello`. One **main-PTT press dumps the FULL external NOR** (`res_nor`,
-flash `0x100000..0x300000` = 2 MiB) once over `/dev/ttyACM0`: `NORDUMP 100000 200000\n` +
-8192 × 256 B raw chunks + `NORDUMP END\n`. One dump per boot (guard byte RAM `0x1C030`,
-cold boot re-arms). Read primitive = the app's own **`_norflash_read` @`0x01E4C386`**
-(`r0=addr, r1=buf, r2=len, r3=cache=0` direct DMA, success `r0==0`, mutex-internal; pinned
-via vendor-clang compile of SDK `norflash.c` + prologue byte-match, §44.2). Chains off the
-v2 cave: `serial_ptt`'s 8 B tail at `0x01EA7774` becomes `goto32` → 168 B nordump cave
-@`0x01EA779E` (`work/ch44/nordump.S`; v2 bytes byte-identical when the option is off).
+Requires `--serial-hello`. Goal wire format (v8+): every **main-PTT press dumps the FULL
+external NOR** (`res_nor`, flash `0x100000..0x300000` = 2 MiB) over `/dev/ttyACM0`:
+`NORDUMP 100000 200000\n` + 8192 × 256 B raw chunks. **v7 is a DIAGNOSTIC PROBE, not the
+dumper: the press emits the header, then the 16 B RAW norflash ctrl block (RAM `0x66C0`:
+`flash_id` LE32 | `capacity` LE32 | `spi handle` LE32 | `spi_num` | `r_width` | pad |
+`open_cnt`), then ONE 256 B read of `0x100000`, then the stock tail — no loop, no close, no
+error path.** The verdict table (auto-decoded by the card): 0 B after header + reboot = open
+faulted; 16 B + reboot = read faulted (handle still 0 after open ⇒ next lever =
+device-framework open, res_nor ops `0x01E934A4`, priv `0x01E93604`); 16 + 256 B alive = all
+primitives work ⇒ v6 died in the 8192-loop (watchdog) ⇒ v8 = per-press slices.
+The driver primitives: `_norflash_open` @`0x01E4C478` (arg ignored, refcounted `open_cnt` RAM
+`0x66D3`, full init at 0 — JEDEC id/capacity/spi handle/cache) + `_norflash_close`
+@`0x01E4C972` (teardown only at 0). Read primitive = the app's own **`_norflash_read`
+@`0x01E4C386`** (`r0=addr, r1=buf, r2=len, r3=cache=0` direct DMA; form CONFIRMED via vendor
+objdump + SDK `norflash.c:355` + wrapper callers `0x01E4C5D8` r3=1 / `0x01E4CAF0` r3=0).
+**★ RETURN-VALUE GOTCHA (§44.14): `_norflash_read` (and the open/close tails) return the
+`mutex_post` RESULT, NOT a status** — the SPI path fully executes before the tail; any
+`if (r0 != 0)` bail is a success-path bail. Chains off the v2 cave: `serial_ptt`'s 8 B tail
+at `0x01EA7774` becomes `goto32` → cave @`0x01EA779E` (`work/ch44/nordump.S`; v2 bytes
+byte-identical when the option is off).
+**Lineage: v1 once-per-boot guard (RAM `0x1C030`) field-FAILED — cold RAM garbage tripped it
+(§44.8). v2 removed the guard; FIELD: header on EVERY press, ZERO payload (§44.9). v3 =
+preflight `[0x66C8]` + `ERR\n`; FIELD: `ERR` fast ⇒ ROOT CAUSE = device NOT OPEN at press
+time (§44.11). v4 = open/close around the loop; FIELD: `ERR` fast again — fail code
+invisible (§44.13). v5 = E-code diagnostic (2 B `E`+failing r0 low byte @RAM `0x1C040/41`);
+FIELD: `E` 0x02 — not a documented failure code ⇒ static re-proof that the driver returns
+the mutex_post result ⇒ v4/v5 bailed ON SUCCESS (§44.14). v6 = ignore all returns (pure
+streamer); FIELD 2026-12-06: header emitted, ZERO payload, radio CRASHED/rebooted at the
+press (dmesg USB disconnect + hub re-enumeration) — open failed, v6 ignored it ⇒ NULL-handle
+read faulted (§44.15). v7 = state-block probe (current).**
 **★ Fire path = the plain-PTT-action press — build with `--PTT=PTT` from a STOCK base**
 (`--PTT=BT-PTT` never reaches `serial_ptt`; building from a remapped base does not revert,
-§44.4a). `cat /dev/ttyACM0` must run BEFORE the press — a closed-port press is a silent
-no-op that still consumes the once-per-boot guard. Capture + verify:
-`work/ch44_nor_capture.sh`. Verification: oracle byte-exact, jl_sim 5/5
-(`work/ch44/nordump_sim.sh`), both suites 0 failures. Image `work/ch44_nordump.bin`
-sha `405c13f2…` = stock `Dumps/dump_internal.bin` + `--bt 4 --PTT=PTT --PTT2=BT-PTT2
---OD-PTT=PTT --conn-num=2 --no-kick --force-page-scan --force-role-keep
---no-disconnect-13 --no-pairing-kick --serial-hello --nor-dump`; stage
-`work/ch44_nordump.sh` (5 sectors vs `work/ch43_hello2.bin`) + card
-`work/ch44_nordump_c.sh`. Full design: [findings/44](../findings/44-cdc-nor-dump.md).
+§44.4a). `cat /dev/ttyACM0` must run BEFORE the press — a closed-port press is a harmless
+silent no-op (cdc gates). Capture + verify: `work/ch44_nor_capture.sh` (multi-dump aware).
+Verification: oracle byte-exact, **jl_sim 6/6** (`work/ch44/nordump_sim.sh` + TX-recording
+stub `work/ch44/stx.S` + close-recording stub `work/ch44/stc.S`; open/read stubs returning
+r0=2 are ignored by the cave), both suites 0 failures; `--show` recognizes v7 native +
+`nordump_v6`/`nordump_v5`/`nordump_v4`/`nordump_v3`/`nordump_v2`/`nordump_v1` legacy states
+(+ `serialhello_nordump_v1..v6` composites). Image `work/ch44_nordump7.bin` sha `2cebaf93…` =
+stock `Dumps/dump_internal.bin` + `--bt 4 --PTT=PTT --PTT2=BT-PTT2 --OD-PTT=PTT --conn-num=2
+--no-kick --force-page-scan --force-role-keep --no-disconnect-13 --no-pairing-kick
+--serial-hello --nor-dump`; stage `work/ch44_nordump7.sh` (writes sector `0x0AC000` only —
+121 B — vs the v6 image on the radio, VM identical) + card `work/ch44_nordump7_c.sh`
+(BINARY capture; auto-decodes the ctrl block + verdict table; T2 = alive-after-probe
+watchdog gate). v6 `work/ch44_nordump6.bin` `cf53070c…` (crashes on press), v5
+`work/ch44_nordump5.bin` `23ef5f18…`, v4 `work/ch44_nordump4.bin` `d0902aad…`, v3
+`work/ch44_nordump3.bin` `3905c9b7…`, v2 `work/ch44_nordump2.bin` `307dde78…` and v1
+`work/ch44_nordump.bin` `405c13f2…` kept as legacy states. Full design:
+[findings/44](../findings/44-cdc-nor-dump.md).
 
 ### `--serial-console` (ch. 45 full-duplex debug console over `/dev/ttyACM0`, v3b FIELD-PASSED 2026-12-04 — the console WORKS)
 

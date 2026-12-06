@@ -960,21 +960,134 @@ assert len(SERIAL2_TAIL_NEW) == 6
 # a goto32 into this cave. Read primitive 0x01E4C386 = _norflash_read
 # (r0=addr, r1=buf, r2=len, r3=cache=0 direct DMA, success r0==0) - byte-
 # matched from SDK norflash.c via vendor-clang compile (findings/44 SS44.2).
-# Guard byte RAM 0x1C030 (one-shot per boot), buffer RAM 0x1C040..0x1C13F
-# (pointer-scan clean). Cave work/ch44/nordump.S: oracle-clean, jl_sim 5/5
-# (work/ch44/nordump_sim.sh). UNTESTED on hardware.
+# Buffer RAM 0x1C040..0x1C13F (pointer-scan clean). v1's guard byte RAM
+# 0x1C030 was never zeroed at boot (field: 'Hello' printed, no NORDUMP
+# header); v2 removed the guard (field 2026-12-05: header prints on EVERY
+# main-PTT press, but ZERO payload bytes + no footer = silent read-fail bail;
+# findings/44 SS44.9). v3 = SELF-DIAGNOSING: static pass CONFIRMED the
+# _norflash_read(addr,buf,len,cache) form is correct (vendor objdump + SDK
+# norflash.c:355 + wrapper callers), so v3 added a preflight [0x66C8] spi-
+# handle != 0 check + 'ERR\n' on any read failure (footer dropped).
+# v3 FIELD 2026-12-05 (findings/44 SS44.11): 'ERR\n' fired FAST, radio alive
+# -> ROOT CAUSE CONFIRMED: [0x66C8] == 0, the norflash device is NOT OPEN at
+# press time (raw _norflash_read has no open check; the tone path opens per
+# file access). v4 = OPEN/CLOSE around the dump loop, both FOUND + DECODED
+# 2026-12-05 via vendor objdump + 0x66C0-user scan (13 sites):
+#   * _norflash_open 0x01E4C478: arg r0 IGNORED; mutex_pend; open_cnt (RAM
+#     0x66D3) == 0 -> full init (spi config, JEDEC id -> [0x66C0], capacity
+#     -> [0x66C4], spi handle -> [0x66C8], cache malloc); else open_cnt += 1.
+#     r0: 0 ok, -14/-19 fail. REFCOUNTED -> safe while tones hold it open.
+#   * _norflash_close 0x01E4C972: arg r0 IGNORED; open_cnt -= 1; only at 0
+#     full teardown (cache flush/free, spi close). Balanced pair = zero side
+#     effects on the tone path.
+# v4 cave: open before the loop; close after on BOTH success and read-fail;
+# preflight dropped (cause known); 'ERR\n' kept for open/read failure.
+# v4 FIELD 2026-12-05 (findings/44 SS44.13): SAME 'ERR\n' FAST, radio alive
+# -> ERR came from an open-fail or read-fail bail (preflight was gone).
+# v5 = ERROR-CODE DIAGNOSTIC (162 B): err path emitted 2 B 'E' + failing r0
+# low byte. v5 FIELD 2026-12-05 (findings/44 SS44.14): after the header,
+# EXACTLY 'E' 0x02 -- NOT a documented failure code (ED/F2). Static re-proof:
+# _norflash_read's tail is `r0 = r9(&mutex 0x66D8); pop; goto mutex_post`
+# => its RETURN VALUE IS THE mutex_post RESULT, not a status; open tails
+# likewise. The tone wrapper norfs_dev_read @0x01E4CAF0 maps non-zero -> -14
+# and tones work, so tone-context post returns 0; ours returned 2 -> the v4/v5
+# != 0 checks BAILED ON SUCCESS (SPI read itself completed fully before the
+# tail). v6 = IGNORE ALL DRIVER RETURN VALUES: hdr -> open -> 8192 x (read +
+# TX 256 B) -> close -> tail, no err path. v6 FIELD 2026-12-06
+# (findings/44 SS44.15): header emitted, ZERO payload, radio CRASHED/REBOOTED
+# at the press (dmesg: USB disconnect + hub EMI re-enable) => open FAILED and
+# the ignored non-zero meant the first read dereferenced the NULL [0x66C8]
+# handle -> fault in the spi helpers. v7 = STATE-BLOCK DIAGNOSTIC PROBE:
+# hdr -> open (r0 ignored) -> TX(0, 0x66C0, 16) RAW CTRL BLOCK (flash_id |
+# capacity | spi handle | spi_num | r_width | pad | open_cnt) -> ONE read
+# (0x100000, 0x1C040, 256, 0) -> TX 256 B -> tail. NO loop, NO close.
+# Verdicts: 28 B + reboot = open faulted; 44 B + reboot = read faulted
+# (handle NULL after open -> open cannot init in press ctx -> next lever =
+# device-framework open); 300 B alive = primitives all work, v6 died in the
+# 8192-loop (watchdog) -> per-press slices. The state block shows WHY
+# (flash_id 0 = JEDEC fail, handle 0 = not open, capacity expect 0x200000,
+# spi_num expect 2).
+# Cave work/ch44/nordump.S: 126 B (ends 0x01EA781C, window end 0x01EA7849),
+# oracle-clean, jl_sim suite work/ch44/nordump_sim.sh (6/6: hdr args, open
+# reached, state-TX args 0x66C0/16 + read args, open r0=2 ignored -> read
+# reached, e2e payload TX + tail, chain). UNTESTED on hardware.
 NORDUMP_CAVE_VA = 0x01EA779E
 NORDUMP_CAVE_BYTES = bytes.fromhex(
+    "67044020c1ff0678ea014236c3fff2bee501c300c3ff78c4e401c3004020"
+    "41e0c0664230c3fff2bee501c30060e08009c1ff40c0010042e000014320"
+    "c6ff86c3e401c6004020c1ff40c0010042e00001c3fff2bee501c3004704"
+    "50ee470780a7c3ff565ee701d3004e4f5244554d50203130303030302032"
+    "30303030300a")
+assert len(NORDUMP_CAVE_BYTES) == 126
+assert NORDUMP_CAVE_VA + len(NORDUMP_CAVE_BYTES) <= 0x01EA7849
+assert NORDUMP_CAVE_BYTES.endswith(b"NORDUMP 100000 200000\n")
+# v6 payload (pure streamer) - FLASHED 2026-12-06 (stage), FIELD: header then
+# CRASH/reboot at the press (dmesg USB disconnect + hub EMI re-enable), zero
+# payload = open FAILED (v5 E 0x02 was open's return), the ignored non-zero
+# meant the first read dereferenced the NULL [0x66C8] spi handle -> fault;
+# recognition-only so --show stays clean on the v6 image.
+NORDUMP_V6_CAVE_BYTES = bytes.fromhex(
+    "4020c1ff0a78ea014236c3fff2bee501c300c3ff78c4e401c300670460e0"
+    "8049c5ff40c00100c6ff86c3e40147e000204016511642e000014320c600"
+    "4020511642e00001c3fff2bee501c30004e10041ff3ff74e4704c3ff72c9"
+    "e401c30050ee470780a7c3ff565ee701d3004e4f5244554d502031303030"
+    "3030203230303030300a")
+assert len(NORDUMP_V6_CAVE_BYTES) == 130
+# v5 payload (E+code diagnostic) - FLASHED 2026-12-05 (stage), FIELD: 'E'
+# 0x02 = NOT a documented failure code: static proof _norflash_read/open
+# RETURN THE mutex_post RESULT, not a status -> the !=0 checks bailed on a
+# SUCCESS path; recognition-only so --show stays clean on the v5 image.
+NORDUMP_V5_CAVE_BYTES = bytes.fromhex(
+    "4020c1ff2a78ea014236c3fff2bee501c300c3ff78c4e401c3009045670460e0"
+    "8049c5ff40c00100c6ff86c3e40147e000204016511642e000014320c6008052"
+    "4020511642e00001c3fff2bee501c30004e10041ff3ff74d4704c3ff72c9e401"
+    "c300048d4704c1ff40c0010052259a40984140204222c3fff2bee501c30050ee"
+    "470780a7c3ff565ee701d3004e4f5244554d5020313030303030203230303030"
+    "300a")
+assert len(NORDUMP_V5_CAVE_BYTES) == 162
+# v4 payload (open/close + ERR) - FLASHED 2026-12-05 (full-image write),
+# FIELD: ERR fast again = open or read refused (v5 emits WHICH code);
+# recognition-only so --show stays clean on the v4 image (superseded).
+NORDUMP_V4_CAVE_BYTES = bytes.fromhex(
+    "4020c1ff2c78ea014236c3fff2bee501c300c3ff78c4e401c3009049670460e0"
+    "8049c5ff40c00100c6ff86c3e40147e000204016511642e000014320c6008052"
+    "4020511642e00001c3fff2bee501c30004e10041ff3ff74d4704c3ff72c9e401"
+    "c300048e4704c3ff72c9e401c3004020c1ff4278ea014224c3fff2bee501c300"
+    "50ee470780a7c3ff565ee701d3004e4f5244554d502031303030303020323030"
+    "3030300a4552520a")
+assert len(NORDUMP_V4_CAVE_BYTES) == 168
+# v3 payload (preflight + ERR, no open) - FLASHED 2026-12-05, FIELD: ERR fast
+# = device-not-open (the diagnostic did its job); recognition-only so --show
+# stays clean on the v3 image (superseded by v4, mutually exclusive).
+NORDUMP_V3_CAVE_BYTES = bytes.fromhex(
+    "4020c1ff1e78ea014236c3fff2bee501c30043e0c86630601043670460e08049"
+    "c5ff40c00100c6ff86c3e40147e000204016511642e000014320c60080504020"
+    "511642e00001c3fff2bee501c30043e00001cc1c4321ff1ef74b4704048a4704"
+    "4020c1ff3478ea014224c3fff2bee501c30050ee470780a7c3ff565ee701d300"
+    "4e4f5244554d5020313030303030203230303030300a4552520a")
+assert len(NORDUMP_V3_CAVE_BYTES) == 154
+# v2 payload (guard removed, silent err bail, 'NORDUMP END' footer) -
+# FLASHED 2026-12-05, field headers-only; recognition-only so --show stays
+# clean on the v2 image (superseded by v3, mutually exclusive).
+NORDUMP_V2_CAVE_BYTES = bytes.fromhex(
+    "4020c1ff1678ea014236c3fff2bee501c300670460e08049c5ff40c00100c6ff"
+    "86c3e40147e000204016511642e000014320c60080594020511642e00001c3ff"
+    "f2bee501c30043e00001cc1c4321ff1ef74b4020c1ff2c78ea01422cc3fff2be"
+    "e501c30047040481470450ee470780a7c3ff565ee701d3004e4f5244554d5020"
+    "313030303030203230303030300a4e4f5244554d5020454e440a")
+assert len(NORDUMP_V2_CAVE_BYTES) == 154
+# v1 payload (guard-byte design) - FLASHED 2026-12-04, recognition-only so
+# --show stays clean on the v1 image (superseded by v2, mutually exclusive).
+NORDUMP_V1_CAVE_BYTES = bytes.fromhex(
     "c3ff30c00100384090574021b8404020c1ff2478ea014236c3fff2bee501c300"
     "670460e08049c5ff40c00100c6ff86c3e40147e000204016511642e000014320"
     "c60080594020511642e00001c3fff2bee501c30043e00001cc1c4321ff1ef74b"
     "4020c1ff3a78ea01422cc3fff2bee501c30047040481470450ee470780a7c3ff"
     "565ee701d3004e4f5244554d5020313030303030203230303030300a4e4f5244"
     "554d5020454e440a")
-assert len(NORDUMP_CAVE_BYTES) == 168
-assert NORDUMP_CAVE_VA + len(NORDUMP_CAVE_BYTES) <= 0x01EA7849
-# serial cave v2 + nordump chain: the serial_ptt 8 B tail becomes
-# goto32 -> NORDUMP_CAVE_VA (4 B) + 2 B zero pad.
+assert len(NORDUMP_V1_CAVE_BYTES) == 168
+# serial cave v2 + nordump chain: the serial_ptt 8 B tail's first 4 B become
+# goto32 -> NORDUMP_CAVE_VA; remaining bytes are dead after the jump.
 assert SERIAL2_CAVE_BYTES[0x52:0x5A] == bytes.fromhex("c3ff565ee701d300")
 NORDUMP_SERIAL2_CAVE_BYTES = (
     SERIAL2_CAVE_BYTES[:0x52]
@@ -4290,21 +4403,53 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
                  "(superseded, mutually exclusive)" % _sn.replace("legacy", ""))
     _nd_w = len(NORDUMP_CAVE_BYTES)
     patches["nordumpcave"] = {
-        "desc": "res_nor dump cave @0x%08X: one-shot 2 MiB external-NOR dump "
-                "over USB CDC on main-PTT press (ch. 44)" % NORDUMP_CAVE_VA,
+        "desc": "res_nor dump cave @0x%08X: 2 MiB external-NOR dump over "
+                "USB CDC on every main-PTT press (ch. 44 v7)" % NORDUMP_CAVE_VA,
         "va": NORDUMP_CAVE_VA,
         "new": NORDUMP_CAVE_BYTES if nor_dump else b"\x00" * _nd_w,
         "states": {
             "native": b"\x00" * _nd_w,
             "nordump": NORDUMP_CAVE_BYTES,
+            "nordump_v1": NORDUMP_V1_CAVE_BYTES[:_nd_w],
+            "nordump_v2": NORDUMP_V2_CAVE_BYTES[:_nd_w],
+            "nordump_v3": NORDUMP_V3_CAVE_BYTES[:_nd_w],
+            "nordump_v4": NORDUMP_V4_CAVE_BYTES[:_nd_w],
+            "nordump_v5": NORDUMP_V5_CAVE_BYTES[:_nd_w],
+            "nordump_v6": NORDUMP_V6_CAVE_BYTES[:_nd_w],
         },
         "labels": {
             "native": "all-zero stock free space (no --nor-dump cave)",
-            "nordump": "ch. 44 --nor-dump cave: guard RAM 0x1C030 one-shot; "
-                       "header 'NORDUMP 100000 200000\\n'; 8192x256 B via "
-                       "_norflash_read 0x01E4C386 (cache=0) + cdc 0x01E5BEF2; "
-                       "footer 'NORDUMP END\\n'; resume TAIL_B 0x01E75E56 "
-                       "(UNTESTED)",
+            "nordump": "ch. 44 --nor-dump v7 STATE-BLOCK PROBE: main-PTT press "
+                       "emits header + 16 B RAW norflash ctrl block RAM 0x66C0 "
+                       "(flash_id|capacity|spi handle|spi_num|r_width|pad|open_cnt) "
+                       "+ ONE 256 B read of 0x100000 then tail; open 0x01E4C478 "
+                       "r0 ignored; NO loop/close/err path; diagnose open/read "
+                       "state after v6 field crash (UNTESTED)",
+            "nordump_v1": "ch. 44 --nor-dump v1 (guard-byte RAM 0x1C030 "
+                          "design, flashed 2026-12-04, field-PARTIAL: cold "
+                          "RAM garbage tripped the guard, dump never "
+                          "started; superseded, mutually exclusive)",
+            "nordump_v2": "ch. 44 --nor-dump v2 (no guard, silent err bail, "
+                          "'NORDUMP END' footer; flashed 2026-12-05, field: "
+                          "header only, ZERO payload bytes = read-fail bail; "
+                          "superseded, mutually exclusive)",
+            "nordump_v3": "ch. 44 --nor-dump v3 (preflight [0x66C8] + ERR; "
+                          "flashed 2026-12-05, FIELD: ERR fast = device NOT "
+                          "OPEN at press time — root cause found, fixed in "
+                          "v4; superseded, mutually exclusive)",
+            "nordump_v4": "ch. 44 --nor-dump v4 (open/close around the loop "
+                          "+ 'ERR\\n'; flashed 2026-12-05 full-image, FIELD: "
+                          "ERR fast again = open or read refused — v5 emits "
+                          "the code; superseded, mutually exclusive)",
+            "nordump_v5": "ch. 44 --nor-dump v5 (E+code diagnostic; flashed "
+                          "2026-12-05, FIELD: 'E' 0x02 = mutex_post result on "
+                          "a SUCCESS path (driver returns post result, not a "
+                          "status); v6 ignores return values; superseded, "
+                          "mutually exclusive)",
+            "nordump_v6": "ch. 44 --nor-dump v6 (pure streamer, ignores driver "
+                       "returns; flashed 2026-12-06, field: header then "
+                       "CRASH/reboot at press = open failed, NULL-handle read "
+                       "fault; superseded, mutually exclusive)",
         },
         "target": "nordump" if nor_dump else "native",
         "ctx_va": NORDUMP_CAVE_VA,
@@ -4371,30 +4516,6 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
         patches["nordumpcave"]["labels"].setdefault(
             _sn, "ch. 30 R-series %s cave occupies this window "
                  "(mutually exclusive)" % _sn)
-    # reverse direction: teach every site whose context window INTERSECTS the
-    # nordump cave to recognise it (same lesson as SS39.19/SS43: sites sharing
-    # a cave run must mirror sibling states).
-    for _shn, _shq in patches.items():
-        if _shn == "nordumpcave" or _shq.get("kind") == "multi":
-            continue
-        if "ctx_va" not in _shq:
-            continue
-        _shv = _shq["ctx_va"]
-        _shw = len(_shq["ctx_base"])
-        if _shv >= NORDUMP_CAVE_VA + _nd_w or _shv + _shw <= NORDUMP_CAVE_VA:
-            continue
-        _o = max(0, NORDUMP_CAVE_VA - _shv)
-        _seg = NORDUMP_CAVE_BYTES[max(0, _shv - NORDUMP_CAVE_VA):
-                                 min(_nd_w, _shv + _shw - NORDUMP_CAVE_VA)]
-        _shb = b"\x00" * _o + _seg
-        if len(_shb) < _shw:
-            _shb += b"\x00" * (_shw - len(_shb))
-        if _shb in (_shq["states"].get("native"), _shq["states"].get("stock")):
-            continue
-        _shq["states"].setdefault("nordump", _shb)
-        _shq["labels"].setdefault(
-            "nordump", "ch. 44 --nor-dump cave occupies this window "
-                       "(mutually exclusive)")
     patches["serialtail"] = {
         "desc": "current-VFO tail @0x%08X: serial 'Hello' on plain-PTT "
                 "press (ch. 43)" % TAIL_VFO_VA,
@@ -4674,6 +4795,14 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
             ("serialhello_v1", SERIAL_CAVE_BYTES),
             ("serialhello_nordump",
              NORDUMP_SERIAL2_CAVE_BYTES + NORDUMP_CAVE_BYTES),
+            ("serialhello_nordump_v3",
+             NORDUMP_SERIAL2_CAVE_BYTES + NORDUMP_V3_CAVE_BYTES),
+            ("serialhello_nordump_v4",
+             NORDUMP_SERIAL2_CAVE_BYTES + NORDUMP_V4_CAVE_BYTES),
+            ("serialhello_nordump_v5",
+             NORDUMP_SERIAL2_CAVE_BYTES + NORDUMP_V5_CAVE_BYTES),
+            ("serialhello_nordump_v6",
+             NORDUMP_SERIAL2_CAVE_BYTES + NORDUMP_V6_CAVE_BYTES),
             ("ledprobe", LEDPROBE_FIRE_BYTES),
             ("gated", GATE_CAVE2_IMG),
             ("inchrdl", INCHRDL_CAVE_BYTES),
@@ -4769,6 +4898,62 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
         "ctx_base": RX2HOOK_NATIVE,
         "ctx_variant": _ctx_variant_fn(RX2HOOK_VA, RX2HOOK_VA, RX2HOOK_NATIVE),
     }
+    # reverse direction: teach every site whose context window INTERSECTS the
+    # nordump cave to recognise it (same lesson as SS39.19/SS43: sites sharing
+    # a cave run must mirror sibling states). Both cave generations, plus the
+    # serial+nordump COMPOSITE (variant + 1 gap byte + cave) for windows that
+    # straddle the serial cave at 0x01EA7722 - the plain serialhello teaching
+    # zero-pads past 123 B and does NOT match a --nor-dump image. Runs LAST:
+    # every site dict (incl. the ch. 45 console sites) must exist first.
+    for _ndk, _ndb, _ndp in (
+            ("nordump", NORDUMP_CAVE_VA, NORDUMP_CAVE_BYTES),
+            ("nordump_v1", NORDUMP_CAVE_VA, NORDUMP_V1_CAVE_BYTES),
+            ("nordump_v2", NORDUMP_CAVE_VA, NORDUMP_V2_CAVE_BYTES),
+            ("nordump_v3", NORDUMP_CAVE_VA, NORDUMP_V3_CAVE_BYTES),
+            ("serialhello_nordump", SERIAL2_CAVE_VA,
+             NORDUMP_SERIAL2_CAVE_BYTES + b"\x00" + NORDUMP_CAVE_BYTES),
+            ("serialhello_nordump_v1", SERIAL2_CAVE_VA,
+             NORDUMP_SERIAL2_CAVE_BYTES + b"\x00" + NORDUMP_V1_CAVE_BYTES),
+            ("serialhello_nordump_v2", SERIAL2_CAVE_VA,
+             NORDUMP_SERIAL2_CAVE_BYTES + b"\x00" + NORDUMP_V2_CAVE_BYTES),
+            ("serialhello_nordump_v3", SERIAL2_CAVE_VA,
+             NORDUMP_SERIAL2_CAVE_BYTES + b"\x00" + NORDUMP_V3_CAVE_BYTES),
+            ("nordump_v4", NORDUMP_CAVE_VA, NORDUMP_V4_CAVE_BYTES),
+            ("serialhello_nordump_v4", SERIAL2_CAVE_VA,
+             NORDUMP_SERIAL2_CAVE_BYTES + b"\x00" + NORDUMP_V4_CAVE_BYTES),
+            ("nordump_v5", NORDUMP_CAVE_VA, NORDUMP_V5_CAVE_BYTES),
+            ("serialhello_nordump_v5", SERIAL2_CAVE_VA,
+             NORDUMP_SERIAL2_CAVE_BYTES + b"\x00" + NORDUMP_V5_CAVE_BYTES),
+            ("nordump_v6", NORDUMP_CAVE_VA, NORDUMP_V6_CAVE_BYTES),
+            ("serialhello_nordump_v6", SERIAL2_CAVE_VA,
+             NORDUMP_SERIAL2_CAVE_BYTES + b"\x00" + NORDUMP_V6_CAVE_BYTES)):
+        for _shn, _shq in patches.items():
+            if _shn == "nordumpcave" or _shq.get("kind") == "multi":
+                continue
+            if "ctx_va" not in _shq:
+                continue
+            _shv = _shq["ctx_va"]
+            _shw = len(_shq["ctx_base"])
+            if _shv >= _ndb + len(_ndp) or _shv + _shw <= _ndb:
+                continue
+            _seg = _ndp[max(0, _shv - _ndb):
+                        min(len(_ndp), _shv + _shw - _ndb)]
+            _shb = b"\x00" * max(0, _ndb - _shv) + _seg
+            if len(_shb) < _shw:
+                _shb += b"\x00" * (_shw - len(_shb))
+            if _shb in (_shq["states"].get("native"), _shq["states"].get("stock")):
+                continue
+            if _ndk.startswith("serialhello"):
+                # composite keys: authoritative overwrite (the plain
+                # serialhello loop may have zero-padded this window wrongly)
+                _shq["states"][_ndk] = _shb
+            else:
+                _shq["states"].setdefault(_ndk, _shb)
+            _shq["labels"].setdefault(
+                _ndk, "ch. 44 --nor-dump%s cave occupies this window "
+                      "(mutually exclusive)"
+                      % (" v1" if _ndk.endswith("_v1")
+                         else " v2" if _ndk.endswith("_v2") else ""))
     return patches
 
 
@@ -5608,16 +5793,22 @@ def main():
         "--nor-dump",
         dest="nor_dump",
         action="store_true",
-        help="RES_NOR DUMP (ch. 44, UNTESTED): one-shot full external-NOR "
-        "dump (res_nor, flash 0x100000..0x300000 = 2 MiB) over "
+        help="RES_NOR DUMP (ch. 44 v7 probe, UNTESTED): full external-NOR dump "
+        "(res_nor, flash 0x100000..0x300000 = 2 MiB) over "
         "/dev/ttyACM0 on a MAIN-PTT press: b\"NORDUMP 100000 200000\\n\" + "
-        "8192 x 256 B raw + b\"NORDUMP END\\n\". One dump per boot (guard "
-        "byte RAM 0x1C030; re-armed by cold boot). REQUIRES --serial-hello "
-        "(chains onto its serial_ptt tail; the 'Hello\\n' prints first). "
-        "Fire path = the plain-PTT-action press: build with --PTT=PTT from a "
-        "stock base (findings/44 SS44.4a) so the main PTT triggers it. "
-        "Reads via the image's own _norflash_read 0x01E4C386 (cache=0, "
-        "mutex-internal); 168 B cave @0x01EA779E. Closed USB port = "
+        "8192 x 256 B raw. SELF-DIAGNOSING: preflight [0x66C8] spi-handle "
+        "!= 0, then b\"ERR\\n\" on any read fail (v2 field: header only, "
+        "zero payload bytes via a silent bail, findings/44 SS44.9-SS44.10; "
+        "footer dropped to pay for the ERR marker). EVERY press runs a "
+        "full dump (press again to retry; v1's RAM guard byte "
+        "field-FAILED). REQUIRES "
+        "--serial-hello (chains onto its serial_ptt tail; the 'Hello\\n' "
+        "prints first). Fire path = the plain-PTT-action press: build with "
+        "--PTT=PTT from a stock base (findings/44 SS44.4a) so the main PTT "
+        "triggers it. Reads via the image's own _norflash_read 0x01E4C386 "
+        "(cache=0, mutex-internal; arg form hardware-static CONFIRMED "
+        "v3 pass); 154 B cave @0x01EA779E. Closed USB "
+        "port = "
         "harmless instant no-op. Capture + verify: "
         "work/ch44_nor_capture.sh.",
     )
