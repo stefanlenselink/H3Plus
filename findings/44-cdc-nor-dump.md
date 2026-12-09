@@ -290,7 +290,12 @@ equal to `Dumps/dump_pre_ch30.bin`; stage `work/ch44_nordump3.sh` + card
 | 2026-12-05 | d0902aad… (v4) | n — `ERR` FAST again, no reboot | y | — | — | — | — | open/close wrapped yet ERR persists = open-fail OR read-fail, code invisible → v5 emits `E`+code §44.13 |
 | 2026-12-05 | 23ef5f18… (v5) | n — `E`+`0x02` after header, no reboot | y | y | y | — | — | E 0x02 = **mutex_post result** — driver returns post result, not a status; v4/v5 `!=0` checks bailed ON SUCCESS §44.14 → v6 ignores returns |
 | 2026-12-05 | cf53070c… (v6) | n — header emitted then **CRASH/reboot at press** (dmesg USB disconnect + hub re-enumeration); ZERO payload bytes | y | y | y | alive after reboot | §44.15: open failed (v5 `E` 0x02 = open's return), v6 ignored it → NULL `[0x66C8]` handle → read faulted in spi helpers → **v7 STATE-BLOCK PROBE** |
-| 2026-12-06 | 2cebaf93… (v7) | UNTESTED | — | — | — | — | flash `sudo bash work/ch44_nordump7.sh`; probe: header + 16 B ctrl block + 256 B read sample; verdict table §44.15 |
+| 2026-12-06 | 2cebaf93… (v7) | n — **44 B: header + 16 B state block arrived, then REBOOT** (dmesg USB re-enumeration); no 256 B payload | y | y | y | alive after reboot | §44.16 DECODE: `flash_id` 0x00852018 / `capacity` 0x01000000 / `spi handle` 2 ⇒ **OPEN PROVEN OK** — crash at read OR 256 B payload TX (TX only proven ≤22 B in press ctx) → **v8 STATE-2 DISCRIMINATOR** |
+| 2026-12-06 | 4c58fd4c… (v8) | **partial — read PROVEN, payload 2/6 presses, ZERO crashes** | y | y | y | alive | §44.17: real JLFS payload (‘tone’+‘index.idx’ at 0x100000) delivered presses 1+2, silently dropped 4/6 = TX FIFO-race zero-return bail (primitive returns bytes-written, no retry) → **v9 RETRY PROBE** |
+| 2026-12-07 | c7efe907… (v9) | **partial — payload 3/5 presses (v8: 2/6), ZERO crashes** | y | y | y | alive | §44.18: retry helps; state blocks healthy every press (fid 0x00852018/cap 0x01000000/handle 2, open_cnt +1/press); 300-try spin < 1 full-speed USB frame (1 ms) = drain window too short → **v10 cap 65535** |
+| 2026-12-07 | 319b21b2… (v10) | **FAIL — payload 2/4 presses (v9: 3/5, v8: 2/6) = ZERO improvement; cap theory DEAD** | y | y | y | alive | §44.19: TX primitive PRESERVES r4–r7 (retry loop structurally sound) + `usb_g_ep_write` decoded: success = returns len, **failure = 0 via a hardware busy/timeout path that is LATCHED for the press** — 65535 retries (~100 ms+) never recover ⇒ drops are state-latched, not spin-length. Next: (a) v10c delay probe (~2–5 ms busy-wait before the payload TX = latch-class discriminator), (b) v11 background/task streaming (true one-shot; console-task cave collides @`0x01EA7722`+293 vs `0x01EA779E`; TMRADD CREATE `0x01E248EC` field-UNVERIFIED), (c) stop at diagnostic closure |
+| 2026-12-08 | 984a4361… (v10c) | **FIELD FLAKY 2026-12-08 — delay ZERO effect: 2/4 delivered (v10: 2/4, v9: 3/5, v8: 2/6); timing/latch theory DEAD (pre-registered FLAKY branch)** | y | y | y | zero crashes; state healthy every press; payload byte-identical JLFS dir data when delivered | §44.21: routes = (i) v11 task-context emitter (only path to a true one-shot; uncertain) / (ii) STOP at diagnostic closure. Radio holds v10c. |
+| 2026-12-08 | 7d9c282d… (v11) | **BUILT + STAGED 2026-12-08, UNTESTED — TASK EMITTER (route (i)): press stub arms only (cursor/flag/open/22 B header) + CDC polling task streams 16×64 B per invocation behind NEW rx2hook `0x01E717D4`; pump-needed capture** | — | — | — | — | §44.22: design+build record; verdict ladder: FULL 2 MiB = drain-task CONFIRMED; PARTIAL = v11.2 pacing/retry; HEADER ONLY = new class → STOP |
 ```
 
 ## §44.11 v3 field: root cause FOUND — the device is not open at press time
@@ -458,7 +463,7 @@ bash work/ch44_nordump6_c.sh             # trial card (capture is BINARY)
 python3 tools/jl_jlfs.py <carved .payload>   # host-verify stream = real NOR content
 ```
 
-## §44.15 v6 field: header then CRASH/reboot → open itself fails in press context → v7 STATE-BLOCK PROBE — BUILT, STAGED, UNTESTED
+## §44.15 v6 field: header then CRASH/reboot → (hypothesis: open fails — REFUTED by v7 field, §44.16) → v7 STATE-BLOCK PROBE — BUILT, STAGED
 
 **v6 FIELD 2026-12-06** (user, verbatim): `bash work/ch44_nor_capture.sh
 /tmp/nor6.bin 20` → **28 bytes**; `cat /tmp/nor6.bin` =
@@ -476,6 +481,9 @@ NULL `[0x66C8]` spi handle ⇒ fault in the spi helpers ⇒ reboot. v5 bailed sa
 (E fast); v6 same root cause, crashed instead of reporting. ⇒
 **`_norflash_open` cannot bring the device up in press context** — or fails for
 a reason the probe will show.
+**CORRECTION (v7 field, §44.16): this hypothesis was REFUTED — the v7 state block
+proved open SUCCEEDS (JEDEC id read, spi handle set); the crash is at the read or
+the first (256 B) payload TX.**
 
 **v7 = STATE-BLOCK DIAGNOSTIC PROBE** (`work/ch44/nordump.S`, **126 B**, entry
 `0x01EA779E`, ends `0x01EA781C`, window end `0x01EA7849`, 43 B spare,
@@ -511,3 +519,435 @@ hardware.**
 sudo bash work/ch44_nordump7.sh          # user flashes
 bash work/ch44_nordump7_c.sh             # probe card (capture is BINARY — xxd)
 ```
+
+## §44.16 v7 field: 44 B state block then reboot — OPEN PROVEN OK → v8 STATE-2 DISCRIMINATOR — BUILT, STAGED, UNTESTED
+
+**v7 FIELD 2026-12-06** (user, verbatim header: "Radio did not crash / freese:").
+Stage `sudo bash work/ch44_nordump7.sh` all green (sha `2cebaf93…`, uboot assert,
+sector-diff `['0AC000']` 121 B, readback IDENTICAL, full-flash strict region 0
+mismatches, boot check ok). Capture `bash work/ch44_nor_capture.sh /tmp/nor7.bin 20`
+→ **44 bytes**: `Hello\n` + `NORDUMP 100000 200000\n` + 16 binary bytes; VERIFY
+'16 payload bytes'. dmesg at press: `usb 1-6: USB disconnect` + immediate
+full-speed re-enumeration (Jieli `4c4a:4155`, `ttyACM0`) = the radio **rebooted
+right after the 16 B state block** — no 256 B read payload arrived.
+
+**16 B state decode** (bytes 28..44 of `/tmp/nor7.bin` = RAM `0x66C0..0x66CF`):
+
+| field | value | verdict |
+|---|---|---|
+| `flash_id` LE32 @0 | `0x00852018` | **JEDEC READ SUCCEEDED in press ctx** — SPI hardware alive |
+| `capacity` LE32 @4 | `0x01000000` | 16 MiB chip (SDK formula `64*2^(0x18-0x10)*1024` KiB); res_nor = 2 MiB window inside it |
+| `spi handle` LE32 @8 | `0x00000002` | **NON-NULL — OPEN SUCCEEDED FULLY** (value = SPI hw index, not a pointer) |
+| bytes @12..15 | 0 | RAM `0x66CC..0x66CF` = SDK struct gap (handle @+8, `spi_num` @+16) |
+
+⇒ **§44.15 hypothesis CORRECTED: open is NOT the problem.** v5's `E` 0x02 = open's
+mutex_post-result return on the SUCCESS path (consistent). The v7 crash happened
+AFTER the state TX, BEFORE any payload ⇒ either (a) the read faulted despite a
+valid handle (r_width/SFR/DMA — `b[0x66D1]` NOT captured, outside the 16 B window),
+or (b) **read succeeded but the 256 B payload TX crashed** — TX in this context has
+only EVER been proven at ≤22 B (Hello 6, hdr 22, state 16); v6 died at its first
+payload TX too (header-only capture). (b) is the leading candidate.
+
+**v8 = STATE-2 DISCRIMINATOR PROBE** (`work/ch44/nordump.S`, **140 B**, entry
+`0x01EA779E`, ends `0x01EA782A`, window end `0x01EA7849`, 31 B spare, oracle-clean,
+zero `???`; jl_sim 6/6 `bash work/ch44/nordump_sim.sh`): push{r7-r4} → hdr TX 22 →
+`open 0x01E4C478` (r0 ignored) → **TX(0, 0x66C0, 24)** (now covers `spi_num`
+`b[0x66D0]`=byte16, `r_width` `b[0x66D1]`=byte17, `open_cnt` `b[0x66D3]`=byte19) →
+`read(0x100000, 0x1C040, 256, 0)` (r0 ignored) → **TX(0, 0x66C0, 24) AGAIN** (state-2
+= proves the read survived) → **TX(0, 0x1C040, 64)** (small first payload write tests
+the size hypothesis) → pop → TAIL_B. New encodings: `r2=24` = `42 38`; `r2=64` =
+`52 20` (oracle picks the 2 B imm5-extended form).
+
+**v8 verdict table (card `work/ch44_nordump8_c.sh` auto-decodes):**
+
+| bytes after header | total | verdict | next lever |
+|---|---|---|---|
+| 24, reboot | 52 | **READ faulted** (handle valid) | decode `r_width` byte 17 first; SPI/SFR/DMA study |
+| 48, reboot | 76 | read OK, crash at **64 B TX** ⇒ chunk-size wall in key ctx | v9 = payload emit via hello2-safe deferred context (ch. 43 §43.11 TX-start `0x01E794A2`) or tiny chunks |
+| 112, alive | 140 | **ALL primitives work at 64 B** | v9 = full dump 32768 × 64 B chunks + watchdog gate |
+
+State expectations: `spi_num` 2, `r_width` 0 (fast-read `0x0b` path), `open_cnt` ≥ 1,
+`flash_id` `0x00852018`, `capacity` `0x01000000`.
+
+Patcher: v8 native (`NORDUMP_CAVE_BYTES` byte-exact vs `work/ch44/nordump.bin`,
+asserts len==140); v7 payload → legacy states `nordump_v7`/`serialhello_nordump_v7`
+(v6/v7 states `.ljust(_nd_w)`-padded — shorter than the 140 B window); `nordump_v6`
+label CORRECTED (v7 decode proved open OK — crash at read-or-payload TX, not
+'open failed'); suites 0/0; `--show` clean ×9 (v1..v7 → matching legacy labels,
+S1 + stock → TARGET native). Image `work/ch44_nordump8.bin`
+`4c58fd4c62dad8bbcfa15e922b41291683f2ec9e0f5fecf8202b18239683f4e8` (diff vs v7
+image = **72 B, sector `0x0AC000` only**; uboot equal). Stage
+`work/ch44_nordump8.sh` + card `work/ch44_nordump8_c.sh`. **UNTESTED on hardware —
+NO v8 field result exists as of this writing.**
+
+```bash
+sudo bash work/ch44_nordump8.sh          # user flashes
+bash work/ch44_nordump8_c.sh             # discriminator card (capture is BINARY — xxd)
+```
+
+---
+
+## §44.17 — v8 FIELD (2026-12-06): read PROVEN, payload flaky 2/6 = TX FIFO race; TX primitive FULLY DECODED; v9 RETRY PROBE
+
+### v8 field result — PARTIAL SUCCESS, zero crashes
+
+Card run (`work/logs/ch44_nordump8_card_20261206_214835.txt`): T1 size=**76 B**,
+T1a alive=y, T1b reboot=n, T2 alive-60 s=y, T3 re-press=76 B, T4 cold boot=y same,
+T5 ‘Hello BT-PTT2’=y. VERIFY decoded both 24 B state blocks:
+`flash_id=0x00852018 capacity=0x01000000 handle=0x2` cs_port byte16=0x17,
+`r_width=0`, `open_cnt=3` → “read SURVIVED”.
+
+User 3-press capture `/tmp/nor8_3_press.bin` (356 B) decoded per press:
+
+| press | bytes after header | payload |
+|---|---|---|
+| 1 (manual) | **112** | state1 24 + state2 24 + **64 B REAL NOR DATA** |
+| 2 (manual) | **112** | identical payload — read deterministic-correct |
+| 3 (manual) | 48 | absent |
+| card ×3 | 48 | absent |
+
+Payload hex head: `8946506a 20000000 f00b2b00 83ff0000 746f6e65 00 ffff… 91326efa
+000a0000 5a040000 02ff0000 696e6465782e69647800 ffff…` = ASCII **‘tone’** and
+**‘index.idx’** — JLFS directory content at flash 0x100000 (ch. 40 volume). The
+read path WORKS end-to-end in press context. `open_cnt` 0x36/37/38 = +1 per press
+(v8 never closes — diagnostic, harmless).
+
+**Revised verdict:** read FULLY WORKS. The 64 B payload TX is FLAKY (2/6 delivered,
+4/6 silently dropped, no crash ever). The 256 B TX (v6/v7) = crash class. ≤24 B
+state TXs always arrive.
+
+### ★ TX primitive `0x01E5BEF2` FULLY DISASSEMBLED (vendor objdump)
+
+```
+0x01E5BEF2 tx(ch=r0, buf=r1, len=r2):
+  r8=0x102F0; r3=[r8+360]                      ; CDC handle; 0 → return 0
+  r9=0x11AF28; if ((b[r9+96] & 0xFFFFFF12) != 18) exit  ; bmTransceiver DTR|RTS gate @0x11AF88
+  mutex_pend(r3+16)
+  loop: r1=buf+written(r4); r2=len-r4; if (r2>=256) r2=256   ; 256 B chunking
+        r0=usb_g_ep_write(ch,buf,chunk)  → 0x01E5BDD2
+        if (r0==0) goto exit              ; ★ ZERO-WRITTEN → BAIL, NO RETRY  = THE DROP
+        if ((b[r9+96]&0xFFFFFF12)!=18) goto exit
+        r4+=r0; if (r4<len) goto loop
+        if (r0==256) usb_g_ep_write(ch,0,0)   ; ZLP after full-256 final chunk
+  exit: mutex_post(r3+16); return r4 = BYTES WRITTEN
+```
+
+`usb_g_ep_write` @`0x01E5BDD2`: packet counter `0xB344`; endpoint table
+`0x0105CC` (`[ep+84]` = FIFO ring capacity); USB SFR base `0x1E1800` (busy-wait
+bit4, `[+4]=0xE04` command, spin bit15); returns 0 on failure. **Leading drop
+theory:** ep FIFO ring still full from the 3 preceding TXs (22+24+24 B queued
+microseconds apart) → `ep_write` returns 0 → wrapper bails = silent drop; success
+when the host drains in time = race. AVOID len ≥ 256 TXs (crash class; ZLP/ring
+path empirically fatal in press context, exact fault undecoded).
+
+### v9 RETRY PROBE (built 2026-12-06)
+
+`work/ch44/nordump.S` = v8 flow + capped retry on the 64 B payload TX
+(primitive returns bytes-written → resume at `buf+written`, stream-correct even
+on partial writes):
+
+```
+… v8 flow (hdr/open/state24/read/state24) …
+r4=0 written; r5=300 cap; r7=0x1C040; r6=64
+top @0x01EA7800: TX(0, r7+r4, r6-r4); r4+=r0
+  if (r4==64) goto done; r5-=1; if (r5!=0) goto top
+done: pop → TAIL_B 0x01E75E56
+```
+
+Closed port = wrapper returns 0 instantly → capped spin ~ms, harmless.
+Cave **160 B** @`0x01EA779E` ends `0x01EA783E` (window end `0x01EA7849`, 11 B
+spare), str_hdr `0x01EA7828`, oracle 0 `???`. New encodings: `r4=r4+r0` `44 1c`,
+`r1=r7+r4` `71 1d`, `r2=r6-r4` `62 1f`, `r5-=1` `fd 3f`, `if(r4==r6)goto`
+`06 e8 lo hi`, `if(r5!=0)goto` `f5 5c`, `r4=0` `44 20`, `r6=64` `56 20`,
+`if(r2==64)goto` `02 f8 01 80`, `goto +8` `04 84`, `b[r3](u)` `38 40`.
+
+jl_sim **7/7** (`work/ch44/nordump_sim.sh`) incl. NEW flaky-stub case:
+`work/ch44/stxf.S` (first len==64 call returns 0, later full — exercises the
+retry) + `work/ch44/stx9.S` (recording stub that RETURNS `r0=len` like the real
+primitive; assembler rejects `[--sp]={pc,r4}` — stackless form used).
+
+Patcher: v9 native (`NORDUMP_CAVE_BYTES` byte-exact vs `work/ch44/nordump.bin`,
+asserts len==160); v8 payload → legacy states `nordump_v8`/`serialhello_nordump_v8`
+(ljust-padded); ★ `--show` regression fixed en route: v2/v3 states switched
+`[:_nd_w]`→`.ljust(_nd_w)` (154 B payloads vs 160 B window). RULE: legacy payload
+shorter than window → ljust; longer → slice. Suites 0/0; `--show` clean ×10
+(v1..v8 → matching labels, S1 + stock → native).
+
+Image `work/ch44_nordump9.bin`
+`c7efe9074c1e1ef8c3f9e19969216485ab301d65dd8d97657edefaf87890e522` (diff vs v8
+image = **74 B, sector `0x0AC000` only**; uboot equal). Stage
+`work/ch44_nordump9.sh` + card `work/ch44_nordump9_c.sh`. **UNTESTED on
+hardware — NO v9 field result exists as of this writing.**
+
+Verdicts (bytes after header): **112 B EVERY press** = retry works → v10 = full
+dump 32768×64 B chunks with the same retry (T2 watchdog gate decisive).
+**48 B** = drops are not the zero-return class → deferred hello2-safe emit
+(ch. 43 §43.11, TX-start entry `0x01E794A2`).
+
+```bash
+sudo bash work/ch44_nordump9.sh          # user flashes
+bash work/ch44_nordump9_c.sh             # retry-probe card (capture BINARY — xxd)
+```
+
+---
+
+## §44.18 — v9 FIELD (2026-12-07): retry lifts delivery to 3/5, zero crashes → cap too short → v10 (cap 65535) — BUILT, STAGED, UNTESTED
+
+### v9 field result — PARTIAL, zero crashes
+
+Radio on `work/ch44_nordump9.bin` `c7efe907…`. Presses over `/dev/ttyACM0`:
+
+- **payload (64 B) delivered 3/5 presses** (v8: 2/6) — the retry loop measurably
+  helps; the dropped presses show the same 70 B header+2×state pattern, radio
+  alive between all presses, **zero crashes**.
+- State blocks healthy on every press: `flash_id 0x00852018`,
+  `capacity 0x01000000` (16 MiB chip — the dump window `[0x100000,0x300000)` is
+  well inside), spi handle 2, cs byte `0x17`, `r_width` 0; `open_cnt` +1 per
+  press (v9 never closes on the success path — by design).
+- Delivered payload identical every time (deterministic read of `0x100000` —
+  JLFS dir strings, matches v8).
+
+### Analysis — the cap, not the class
+
+The retry loop spins `TX(0, buf+written, 64-written)` up to **300** times. Each
+zero-return iteration costs only a few µs (FIFO check fails, return) — the whole
+300-try spin takes **well under one full-speed USB frame (1 ms)**. When the ep
+FIFO ring is still full from the three preceding TXs (22+24+24 B) the host-in
+drain needs ≥ 1 frame; the spin gives up before the ring ever opens. The 3/5 vs
+2/6 spread is exactly the timing coin-flip this predicts. Fix = raise the cap
+until it spans several frames.
+
+### v10 — same cave, retry cap 300 → 65535 (built 2026-12-07)
+
+One source change in `work/ch44/nordump.S`: `r5 = 65535`. 65535 does **not** fit
+the 4 B mod-imm form, so `li` emits the 6 B wide form
+(`45 e0 2c 01` → `c5 ff ff ff 00 00`) — the cave grows **160 → 162 B**, ends
+`0x01EA7840` (window end `0x01EA7849`, 9 B spare). `str_hdr` moves to
+`0x01EA782A`, retry `top` `0x01EA7802`, `done` `0x01EA781A`. Worst case closed
+port = 65535 × ~0.5 µs ≈ **30–60 ms capped spin** in the TX-start context —
+harmless (no watchdog bite at this scale, same class as the proven inline flow).
+
+Verified pre-flash: oracle disasm 0 `???`; jl_sim **7/7** (cap value not
+asserted — same suite, str/stub VAs updated for the shifted `str_hdr`); patcher
+v10 native (`NORDUMP_CAVE_BYTES` byte-exact vs `work/ch44/nordump.bin`, 162 B
+assert) + v9 → legacy states `nordump_v9`/`serialhello_nordump_v9` (ljust);
+suites **0/0**; `--show` clean ×11 (v1..v9 labeled, S1/stock native).
+
+Image `work/ch44_nordump10.bin`
+`319b21b215141367601245ebb3f09f6887b96948e20b6282798b2886ec5fe416` (diff vs v9
+image = **70 B, sector `0x0AC000` only**; uboot equal to `Dumps/dump_pre_ch30.bin`;
+`nordumpcave` shows **current v10** on the image). Stage `work/ch44_nordump10.sh`
+(BASE = v9 image, one-sector write) + card `work/ch44_nordump10_c.sh` (P1 = 8
+presses, per-press byte analyzer embedded).
+
+Verdicts (bytes per press): **112 B EVERY press (5+)** = cap fix works → v11 =
+full dump (RAM cursor `0x1C140` + range-validity init + per-press 64 B slices,
+watchdog gate decisive). **Still flaky at 65535** = drops are not a spin-length
+class at all → deferred hello2-safe emit (ch. 43 §43.11, TX-start entry
+`0x01E794A2`).
+
+```bash
+sudo bash work/ch44_nordump10.sh         # user flashes
+bash work/ch44_nor_capture.sh            # terminal 1 (binary capture)
+bash work/ch44_nordump10_c.sh            # field card
+```
+
+## §44.19 — v10 FIELD (2026-12-07): payload 2/4 = cap 65535 changed NOTHING → TX/`usb_g_ep_write` static decode → drops are hardware-LATCHED → v10c delay probe / v11 background streaming / stop
+
+### 44.19.1 Field runs + accounting
+
+User ran the v10 image (`319b21b2…`) twice:
+
+| run | presses | capture | capture verdict |
+|---|---|---|---|
+| `/tmp/nor10.bin` (40 s) | 1 | 76 B | 1 dump, 48 B body, no footer |
+| `/tmp/nor10b.bin` (40 s) | 3 | 356 B | 3 dumps: 118 / 118 / 48 B, no footer |
+
+`work/ch44_nor_capture.sh` accounting: splits at each `NORDUMP 100000 200000\n`
+header; "payload bytes" = header-to-next-header (INCLUDES the next press's
+`Hello\n`); footer `NORDUMP END\n` never exists in v8+ (dropped by design). So
+the "118" dumps = **112 B body (state 48 + payload 64) + 6 B next-press
+`Hello`** = FULL PRESS. The "48" = state-only = payload DROPPED.
+
+My byte-level decode of both captures:
+
+- Press 1 (`nor10.bin`): body 48 B → **payload dropped**.
+- Presses 1–2 (`nor10b.bin`): body 112 B each → **payload delivered**;
+  press 3: 48 B → dropped.
+- **TOTAL 2/4 delivered. v9 = 3/5, v8 = 2/6 → cap 65535 gave ZERO
+  improvement over cap 300. The spin-length theory (§44.18) is DEAD.**
+- State block byte-identical and healthy on EVERY press: `flash_id
+  0x00852018`, `capacity 0x01000000` (16 MiB chip), spi handle 2, cs port
+  `0x17`, `r_width` 0, `open_cnt` 07→0a (+1/press, never closed — by design).
+- Payload when delivered is **byte-identical across presses**: the real JLFS
+  directory data at `0x100000` (`tone`, `index.idx` entries + timestamps) —
+  the read path is deterministic and healthy. No crashes, no reboot, radio
+  alive between presses.
+
+### 44.19.2 Static decode #1 — TX primitive `0x01E5BEF2` (register class CLOSED)
+
+Vendor objdump (`/tmp/opencode/app.elf`, range ..`0x01E5C0C6`):
+
+- Prologue `[--sp] = {rets, r9-r4}` → **PRESERVES r4–r7** → the cave's retry
+  loop state (`r4` written-counter, `r5` cap, `r6` 64, `r7` buf) is safe
+  across TX calls → **register-clobber hypothesis DEAD**.
+- Flow: handle = `[0x102F0+360]` (0 → return 0); gate `(b[0x1AF88] & 0x12)
+  == 0x12` checked at entry AND after every successful `ep_write`;
+  `mutex_pend(handle+16, 0)` (return unchecked); loop:
+  `usb_g_ep_write(0, buf+written, min(remaining, 256))` — **ret == 0 →
+  mutex_post → return written-so-far (ABORT, no internal retry)**; written +=
+  ret; loop while written < len; ZLP `(0,0,0)` only after a full-256 B final
+  chunk; `mutex_post`; return written.
+
+### 44.19.3 Static decode #2 — `usb_g_ep_write` `0x01E5BDD2`
+
+- Prologue `{rets, r15-r4}` + 20 B locals. EP table `r12 = 0x105CC`;
+  ring capacity `[ep+84]`; chunk = `umin(cap, remaining)`; USB SFR base
+  `0x1E1800`; packet arithmetic on `len>>6`.
+- Hardware busy-wait: SFR bit `([0x1E1800] & 4)`; writes `0xE04` to
+  `[0x1E1804]`; polls `[0x1E1804]` signed < 0 for up to ~20001 iterations
+  (timeout marker `r0 = 17`); then reads status regs 17|18<<8, masks
+  `0x4001`, `if (status == 1) goto restart` (internal HW retry).
+- Copies the chunk to `ep->[20]` (EP DMA/FIFO pointer) via memcpy, then HW
+  kick calls.
+- **Return: SUCCESS = the original len; FAILURE = 0** (`r0 = 0` @`0x01E5BEEC`
+  → epilogue). Confirms the wrapper's abort-on-zero semantics exactly.
+
+### 44.19.4 Verdict — the failure is LATCHED, not drained
+
+The payload TX is the 4th TX of a rapid burst (Hello 6 → hdr 22 → state1 24 →
+state2 24 → payload 64). It fails **atomically**: every one of up to 65535
+retries (≥100 ms of spinning) returns 0, yet the identical flow delivered the
+payload on other presses. If the blocker were a ring/busy window that drains
+with host reads (capture runs continuously), the spin would have caught it.
+It didn't ⇒ **once the first payload attempt misses the hardware window
+(previous 24 B transfer not complete / EP state), the failure condition is
+latched for the press** — a state-latched drop, immune to retry count. The
+~50/50 per-press split = whether the first payload attempt catches the window.
+
+Alternatives considered and weakened: register clobber (dead — prologue
+preserves r4–r7); host lag (dead — continuous reads + latch-over-100 ms);
+gate flip (dead — state2 TX right before payload succeeds).
+
+### 44.19.5 Routes forward (user picks)
+
+- **(a) v10c DELAY PROBE** — cheapest discriminator: same cave + a ~2–5 ms
+  busy-wait between the state2 TX and the payload TX (and/or inside the retry
+  loop). **100 % payload delivery = timing/latch class CONFIRMED** → the fix
+  is pacing, and v11 can be designed on that basis. Still ~50 % = the latch is
+  independent of pre-payload timing → go (b) or (c).
+- **(b) v11 BACKGROUND/TASK STREAMING** — the true one-shot: press arms a RAM
+  cursor (`0x1C140` + range-validity init); a background context streams
+  paced 64 B chunks while the radio stays usable (2 MiB at full-speed effective
+  rates ≈ seconds). Blockers: the ch. 45 console-task cave `0x01EA7722`
+  (293 B) COLLIDES with the nordump cave `0x01EA779E` — one image can't carry
+  both without a redesign; TMRADD CREATE `0x01E248EC` (ch. 39 §39.60) is
+  field-UNVERIFIED; inline press-context streaming of 2 MiB = ~33 s blocking =
+  watchdog/lockup risk (ch. 43 lock class).
+- **(c) STOP at diagnostic closure** — proven: open OK, read OK, real JLFS
+  payload, TX works inline at ~50–60 % per 64 B chunk. The full-dump goal
+  needs (a)→(b) investment.
+
+v10c IS built + staged (user picked route (a), §44.20); v11 waits for the v10c field verdict. Radio holds v10 `319b21b2…`
+(stable daily-driver class: zero crashes, zero freezes; the probe simply
+delivers ~half the presses).
+
+## §44.20 v10c DELAY PROBE — BUILT + STAGED 2026-12-08 (user picked route (a))
+
+**Motivation**: §44.19 killed the cap theory (v10 FIELD: payload 2/4, ZERO improvement from
+cap 65535) and decoded the drop as a LATCHED hardware-busy miss. Route (a) = the cheapest
+discriminator: give the EP hardware time to clear its window before (and between) payload TX
+attempts. If the payload then lands EVERY press, the class is timing/latch and the v11
+streaming design gets per-chunk pacing; if it still drops, the class is drain/task and the
+inline route is closed.
+
+**Design (one change vs v10, three enablers)**:
+- **Delay INSIDE the retry loop**: at `top:` (before EVERY payload TX attempt, including the
+  first) load `r8 = 65535` (6 B `li` `c8 ff ff ff 00 00` @`0x01EA77FC`) and spin
+  `r8 -= 1` (`f8 e0 01 80` @`0x01EA7802`) / `if (r8 != 0) goto dl` (`88 f8 fc 01` @`0x01EA7806`)
+  ≈ 1.5–5 ms depending on clock/cycles-per-iter. `r8` is call-clobbered but the spin contains
+  no calls and r8 is re-loaded every iteration — safe. Worst case cap 100 × (delay+TX) < 1 s.
+- **Cap r5 65535→100** (6 B `li` → 2 B `5d 24`, −4 B): with per-attempt delays, 100 delayed
+  attempts already span ~0.15–0.5 s; 65535 was only ever a spin-length knob and field-proven
+  irrelevant (§44.19).
+- **Read len 256→64** (4 B `42 e0 00 01` → 2 B `52 20`, −2 B): the payload TX only ever sends
+  the first 64 B of the buffer, so the extra 192 B were dead weight.
+- **Dead ends**: (1) persisting the TX VA in r9 across calls (would free 18 B) is DEAD —
+  `_norflash_read`'s prologue CLOBBERS r9 (`r9 = r4+24` scratch for the mutex addr); per-TX
+  `r3 = 0x01E5BEF2` + `call r3` stays. (2) The oracle `as` REJECTS a direct `goto <imm>` tail
+  ("no encoding fits the operands") — the tail must stay `r3 = 0x01E75E56` + `goto r3`.
+  (3) After a failed `as`, a stale `nordump.o` re-links into garbage — always check the `as`
+  exit before trusting ld/objcopy output.
+
+**Size**: 162 − 4 − 2 + 14 = **170 B**, entry `0x01EA779E`, ends `0x01EA7848` (window end
+`0x01EA7849`, **1 B spare**); str_hdr `0x01EA7832`; disasm 0 `???` (string bytes after
+str_hdr decode as garbage — expected).
+
+**Verification**: jl_sim **7/7** — M5/M6 need `--max-steps 600000` (each press now runs 1–2
+× 65535-iteration delay spins ≈ 263K steps; the 200000 default stopped M5 mid-spin-2).
+Patcher: `NORDUMP_CAVE_BYTES` = v10c 170 B (byte-exact), v10 → legacy
+`NORDUMP_V10_CAVE_BYTES` + `nordump_v10` state + `serialhello_nordump_v10` composite +
+teach-loop. **★ RECOGNITION FIX**: `_nd_w = len(NORDUMP_CAVE_BYTES)` is DYNAMIC (now 170) and
+the `show()` matcher compares EXACT-length slices — the v1/v4/v5 legacy states used bare
+`[:_nd_w]` (168/168/162 B) and went UNKNOWN at the 170 B window. Fixed to the ljust form
+(decrypted tails after the v1/v4/v5 payloads verified ALL-ZERO ⇒ ljust is byte-exact).
+RULE: every legacy nordump state uses `.ljust(_nd_w, b"\x00")[:_nd_w]`. Suites 0/0;
+`--show` ×13 all recognized (v1..v10 legacy + v10c current + S1/stock TARGET).
+
+**Image/stage/card**: `work/ch44_nordump10c.bin` `984a4361…` = v10 image + **111 B, sector
+`0x0AC000` ONLY**, uboot equal; stage `work/ch44_nordump10c.sh` (BASE = v10 = radio current);
+card `work/ch44_nordump10c_c.sh` (8 presses ~3 s apart + embedded per-press analyzer).
+
+**Verdict preregistration**: body ≥112 B (hdr+2×state+64 B payload) on EVERY press (5+) =
+the delay clears the latched window ⇒ **timing/latch class CONFIRMED** ⇒ v11 = paced
+streaming (per-chunk delay, RAM cursor `0x1C140` + per-press slices, watchdog gate decisive).
+Body still 48 B = NOT a timing class ⇒ drain-task class ⇒ task-context emitter (ch. 45
+console task or TMRADD-create `0x01E248EC`) or STOP at diagnostic closure. UNTESTED.
+
+### 44.21 v10c FIELD 2026-12-08: FLAKY — the delay had ZERO effect; timing theory DEAD
+
+**Field runs** (user, manual capture — the card was not run):
+
+- `bash work/ch44_nor_capture.sh /tmp/nor10c.bin 60` — 1 press: 76 B total; body 48 B = state-only ⇒ payload DROPPED.
+- `bash work/ch44_nor_capture.sh /tmp/nor10c2.bin 60` — 3 presses: 356 B; bodies 112 / 112 / 48 B ⇒ presses 1–2 DELIVERED the 64 B payload, press 3 DROPPED.
+- **TOTAL 2/4 delivered — IDENTICAL to v10 (2/4). v9: 3/5, v8: 2/6. The delay changed nothing.**
+
+**Raw-capture decode** (python over /tmp/nor10c*.bin):
+
+- Per-press wire: `Hello\n`(6) + header(22) + body. The payload (when delivered) is BYTE-IDENTICAL to v8/v9/v10: JLFS dir data at `0x100000` (`8946506a…` + "tone" + "index.idx" + 0xFF padding) — the read path is deterministic and healthy.
+- State blocks healthy every press: fid `0x00852018`, cap `0x01000000`, handle 2; open_cnt 3→4→5→6 (+1/press — the cave never closes).
+- The 0xFF bytes before `Hello` on presses 2–3 = the previous press's payload tail (0xFF padding), not wire garbage.
+- Observation: the 3-press pattern is delivered-delivered-dropped in BOTH the v10 and the v10c runs (n=2 runs — could be coincidence; a 10-press run would be needed to confirm a burst-position effect).
+
+**VERDICT: pre-registered FLAKY branch ⇒ NOT a timing class.** The 1.5–5 ms busy-wait before EVERY payload TX attempt (inside the retry loop) had ZERO effect on the delivery rate. Combined with v10 (65535 instant retries, zero recovery): the drop is LATCHED for the press and immune to both retry count AND waiting. "Transient HW busy window that time clears" is DEAD.
+
+**Remaining hypotheses** (statically unresolved):
+
+1. **Drain-task class**: the EP-ring drain is driven by a task/stack path that does not run in the press context; once the press burst (Hello+hdr+2×state = 76 B) fills the ring, it cannot drain until the press returns ⇒ latched failure. Success ≈ whether ring room exists at payload time (~50 % coin-flip). A task-context emitter that yields between chunks would fix it.
+2. **Length/position class**: the payload is ALWAYS the 5th TX and the ONLY 64 B TX (22/24 B always deliver). Length and position are confounded; never tested separately. (The v6/v7 256 B crash is a separate class.)
+3. Per-press EP/driver state corruption (least likely — the state blocks are healthy every press).
+
+**Routes** (user picks):
+
+- **(i) v11 TASK EMITTER** — the only remaining path to a true one-shot 2 MiB dump: the press sets a RAM flag + cursor; the CDC polling task (ch. 45 hook site `0x01E717D4`, field-proven emit context) streams paced chunks with natural yields between them. Uncertainties: sustained-stream drain in task context UNPROVEN (console replies are small); cave crunch — the 295 B run is fully used, the emitter must restructure the 170 B nordump cave; the polling task blocks during the stream; TMRADD-create `0x01E248EC` still field-unverified. Big cycle, uncertain payoff. Optional cheap sub-probe first: v10d reorder (payload as the 3rd TX, states dropped) to test hypothesis 2.
+- **(ii) STOP at diagnostic closure** — open/read/TX/mechanism all PROVEN and documented; inline 64 B-chunk delivery ≈50 % and latch-immune; the full dump over the inline press path is architecturally blocked. The chapter closes with the complete mechanism record.
+
+Radio holds v10c `984a4361…` (stable; zero crashes across all field runs v1–v10c).
+
+---
+
+## §44.22 v11 TASK EMITTER — BUILT + STAGED 2026-12-09 (user picked route (i); UNTESTED)
+
+**Static pass resolved the polling task.** CDC polling task `FUN_01e71734` loop head `0x01E717AC` (full.lst authoritative): two mystery calls into the `0x02xxxxxx` region (`0x021127B4` with buf/0/256, `0x02002B66` with 0x10F8C/0 — identity unknown, NOT chased; the design is robust to either a blocking or a spinning model), then `r0 = b[0xB2DC]; if (r0 != 1) goto 0x01E717DA` (`0x01E717C2`) — **the hook block `0x01E717C6..D8` runs ONLY while `b[0xB2DC]==1`** ⇒ host-side pumping required. Inside: `cdc_read_data` @`0x01E5BC4A` (r0=n, r5=buf 256 B), hook site `0x01E717D4` = 4 B `01 17 42 21` (`r1 = r0.b0(u); r2 = 1`), resume `0x01E717D8` → `0x01E717F2`. Live registers across the loop: r4=0x10F8C, r6=0x102F0, r7=0xB2DC (the ch. 45 C17 gate).
+
+**Two-binary layout (both patcher slots reused; the serial2 payload is REPLACED).**
+- **Stub @`0x01EA7722` (94 B; slot 123, 29 B spare)** — the serialhook target is UNCHANGED (identical 4 B); the tailvfo site RETARGETS to entry_b `0x01EA772E`. entry_a = pure passthrough (`r0 = b[r7+0x47]; r3 = 0x01E794A6; goto r3` — BT-PTT/BT-PTT2 presses neither arm nor emit; the serial2 variant strings are dropped). entry_b = the fire path (plain PTT via TAIL_VFO `0x01E75E50`): push {r7-r4} → cursor word `0x1C080` := `0x100000` → flag byte `0x1C084` := 1 → `_norflash_open` (r0 ignored; never closed — open_cnt +1/press harmless, v8-v10c precedent) → **TX the 22 B header `NORDUMP 100000 200000\n`** (str @`0x01EA776A`; same framing as v3-v10c — the capture keys on it) → pop → TAIL_B replay (`r0 = b[r4+0x77]>>7; goto 0x01E75E56`). Returns IMMEDIATELY — the inline dump is gone.
+- **Emitter @`0x01EA779E` (170 B; slot 171, 1 B spare)** behind the **NEW rx2hook site `0x01E717D4`** (stock `01 17 42 21` → goto32): push {r9-r0} (`d8 e8 ff 03`; covers the live r4/r6/r7 + full-word r0) → flag check; **FAST PATH** (flag≠1): pop → replay `r1 = r0.b0(u); r2 = 1` → `li r3, 0x01E717D8; goto r3` (zero-clobber). **SLOW PATH**: end = min(cursor+1024, `0x300000`) → word `0x1C088`; loop 16×: `_norflash_read(cursor, buf 0x1C040, 64, 0)` (**clobbers r4-r9 → r9 RELOADED from the `0x1C040` base each iteration**; buf=+0/cursor=+0x40/end=+0x48) + `TX(0, buf, 64)` (preserves r4-r9) + cursor+=64; while cursor<end. done_flag: cursor ≥ `0x300000` → flag := 0 (mid-stream keeps flag=1 → the next invocation continues). Then the same replay+resume. NO retry loop (v11.1 lean bet); NO footer — **size-based completion** (exactly 0x200000 B after the header). 2 MiB = 32768 chunks = 2048 invocations.
+
+**Verification.** Oracle disasm 0 `???` both binaries (branch targets hand-verified; 4-B branches base=addr+4, 2-B base=addr+2). jl_sim `work/ch44/v11_sim.sh` **10/10**: S1a/S1b entry_a passthrough (r0 replay 0/5, stream state untouched); S2/S3 entry_b arm (cursor+flag stored BEFORE open; TX record r1=`0x01EA776A` r2=22; TAIL_B r0=1/0); E1 fast-path zero-clobber (r0/r1/r2/r4/r6/r7 preserved); E2 slow one invocation = 16×64 (cursor `0x100000`→`0x100400`, end stored, flag stays 1); E2c read clobbers r4-r9 with garbage → identical result (the r9 reload PROVEN); E5 read-addr recording (last = `0x1003C0` = the 16th chunk); E3 end-of-stream clamp (`0x2FFC00`→`0x300000`, flag CLEARED); E4 already-done entry → flag cleared, no stream. Suites 0/0. `--show` clean ×4: v11 (all five sites current: serialcave/nordumpcave/serialtail `serialhello_nordump_v11`/serialhook/`nordump_stream` rx2hook), v10c (`nordump_v10c` legacy + rx2hook native), hello2, stock.
+
+**Patcher.** `NORDUMP_CAVE_BYTES` = the v11 emitter (the old v10c blob → `NORDUMP_V10C_CAVE_BYTES` legacy); `NORDUMP_V11_STUB_CAVE_BYTES` = stub 94 B + 29 zeros (asserts: entry_a native replay, push @0x0C, header string @0x48); `NORDUMP_V11_TAIL_NEW` = goto32(`0x01E75E50`→`0x01EA772E`) + 2 B zero pad (the 6-B state pattern); `RX2HOOK_NORDUMP` = goto32(`0x01E717D4`→`0x01EA779E`). Sites: serialcave (v11 stub payload + state), nordumpcave (`nordump` = v11 + `nordump_v10c` legacy), serialtail (v11 target), rx2hook (`nordump_stream` state; console+nor_dump mutually exclusive). Teach loops version-matched (`_ndp2` — the v10c state pairs the v10c payload, v11 the v11; the hybrid-state bug class fixed). **Wanted fix: `if args.nor_dump: wanted += ["nordumpcave", "rx2hook"]`** — rx2hook was console-only; the FIRST v11 image build missed the stream hook (caught by the sector diff vs v10c). Dependency UNCHANGED: `--nor-dump` still requires `--serial-hello` (it supplies the serialhook; the tailvfo+serial2 slots are reused).
+
+**Image + staging.** `work/ch44_nordump11.bin` sha256 `7d9c282de98caa2619481ed67555957c917a63f84c91ba4c2b5907644a467ef9` = stock `Dumps/dump_internal.bin` + recipe `--bt 4 --PTT=PTT --PTT2=BT-PTT2 --OD-PTT=PTT --conn-num=2 --no-kick --force-page-scan --force-role-keep --no-disconnect-13 --no-pairing-kick --serial-hello --nor-dump`; uboot asserted equal; diff vs v10c = **3 sectors `0x076000` (rx2hook, 4 B) + `0x07A000` (tailvfo, 1 B) + `0x0AC000` (cave run, 279 B) = 284 B**. Stage `work/ch44_nordump11.sh` (BASE = `work/ch44_nordump10c.bin` `984a4361…` = radio current; sector-diff assert 284 B; uboot double-assert; radio-state precheck + full-flash verify) + card `work/ch44_nordump11_c.sh` + **capture+pump `work/ch44_nor_capture11.sh`** (a persistent-fd writer sends 1 NUL byte every 3 ms — NUL ≠ the `0x5A` protocol magic; ONE open avoids per-byte serial-state toggling). Build history note: the first v11 build carried a `Hello\n` marker (sha `ce528782…`) — superseded by the 22 B header for capture framing (same string VA `0x01EA776A`; stub 78→94 B).
+
+**UNTESTED — hardware. Verdict ladder (field run → §44.23):** FULL (header + exactly 0x200000) = drain-task class CONFIRMED → v11 is the working dumper; PARTIAL/stall = v11.2 (N=4 chunks / per-chunk pacing / bounded retry); HEADER ONLY = 64 B TX latched even in hook context ⇒ NEW class ⇒ STOP at diagnostic closure. Radio holds v10c until flashed.

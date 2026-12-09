@@ -698,18 +698,38 @@ writes are dropped by design). Full design + evidence:
 intact, cold USB-off silent no-op, replug recovers. v1 (TX-start-tail emit) locked the radio
 (§43.7) — kept only as legacy states. CDC debug-logger how-to: §43.9.**
 
-### `--nor-dump` (ch. 44 external-NOR dump over `/dev/ttyACM0`; v7 STATE-BLOCK PROBE UNTESTED)
+### `--nor-dump` (ch. 44 external-NOR dump over `/dev/ttyACM0`; **v11 TASK EMITTER BUILT 2026-12-09, UNTESTED** — v10c FIELD FLAKY 2/4: delay ZERO effect, timing DEAD, drops LATCHED per press (§44.19-21) → route (i): press stub arms only + the CDC polling task streams 16×64 B per invocation behind rx2hook `0x01E717D4`, §44.22)
 
-Requires `--serial-hello`. Goal wire format (v8+): every **main-PTT press dumps the FULL
+**v11 (current):** two binaries in the 295 B cave run — **stub @`0x01EA7722` (94 B)** replaces the serial2 payload (serialhook VA/bytes identical; **tailvfo retargets to entry_b `0x01EA772E`**; entry_a = pure passthrough — BT-PTT/BT-PTT2 presses neither arm nor emit; serial2 variant strings dropped). entry_b (plain-PTT fire path via TAIL_VFO `0x01E75E50`): arm cursor word `0x1C080` := `0x100000` + flag byte `0x1C084` := 1 + `_norflash_open` + **TX 22 B header `NORDUMP 100000 200000\n`** + TAIL_B replay → returns IMMEDIATELY (the v10c inline dump is gone). **Emitter @`0x01EA779E` (170 B)** behind **NEW site rx2hook `0x01E717D4`** (stock `01 17 42 21` → goto32; CDC polling task `FUN_01e71734` = the ch. 45 field-proven emit context; stock guard `b[0xB2DC]==1` @`0x01E717C2` ⇒ **host must pump** 1 B/3 ms): push {r9-r0}; flag≠1 → zero-clobber replay (`r1 = r0.b0(u); r2 = 1`) + resume `0x01E717D8`; flag==1 → 16×64 B chunks (end = min(cursor+1024, `0x300000`) word `0x1C088`; buf `0x1C040`; read clobbers r4-r9 → r9 reloaded per chunk; TX preserves r4-r9), flag cleared only when cursor ≥ `0x300000`. NO footer — size-based completion (exactly 0x200000 B after header); 2 MiB = 2048 invocations. Patcher: `nordump` = v11 emitter, `nordump_v10c` legacy, `serialhello_nordump_v11` (stub+tailvfo), `nordump_stream` (rx2hook); **`--nor-dump` wanted now adds `nordumpcave`+`rx2hook`**; dependency UNCHANGED (still requires `--serial-hello`). Image `work/ch44_nordump11.bin` `7d9c282d…` (diff vs v10c = `0x076000`+`0x07A000`+`0x0AC000`, 284 B); stage `work/ch44_nordump11.sh` (BASE = v10c) + card `work/ch44_nordump11_c.sh` + capture+pump `work/ch44_nor_capture11.sh`; jl_sim 10/10, oracle 0 `???`, suites 0/0, `--show` clean ×4.
+
+Requires `--serial-hello`. Goal wire format: every **main-PTT press dumps the FULL
 external NOR** (`res_nor`, flash `0x100000..0x300000` = 2 MiB) over `/dev/ttyACM0`:
-`NORDUMP 100000 200000\n` + 8192 × 256 B raw chunks. **v7 is a DIAGNOSTIC PROBE, not the
-dumper: the press emits the header, then the 16 B RAW norflash ctrl block (RAM `0x66C0`:
-`flash_id` LE32 | `capacity` LE32 | `spi handle` LE32 | `spi_num` | `r_width` | pad |
-`open_cnt`), then ONE 256 B read of `0x100000`, then the stock tail — no loop, no close, no
-error path.** The verdict table (auto-decoded by the card): 0 B after header + reboot = open
-faulted; 16 B + reboot = read faulted (handle still 0 after open ⇒ next lever =
-device-framework open, res_nor ops `0x01E934A4`, priv `0x01E93604`); 16 + 256 B alive = all
-primitives work ⇒ v6 died in the 8192-loop (watchdog) ⇒ v8 = per-press slices.
+`NORDUMP 100000 200000\n` + raw payload chunks. **v10c is a DIAGNOSTIC DELAY PROBE, not
+the dumper: the press emits the header, opens the NOR, emits the 24 B RAW norflash ctrl block
+(RAM `0x66C0`: `flash_id` LE32 | `capacity` LE32 | `spi handle` LE32 | 4 B gap | cs port |
+`r_width` | pad | `open_cnt`), does ONE 64 B read of `0x100000`, emits the SAME 24 B state
+block AGAIN (read-survived marker), then a 64 B payload TX wrapped in a DELAYED RETRY LOOP —
+each attempt FIRST busy-waits ~1.5–5 ms (`top:` loads `r8 = 65535`, spin) then
+`TX(0, buf+written, 64-written)`; cap 100 ⇒ worst-case press block < 1 s; closed port =
+capped spin, harmless — the TX primitive returns BYTES WRITTEN and bails on zero with NO
+internal retry, so the cave retries), then the stock tail — no dump loop, no close.**
+Verdict table (auto-decoded by the card; bytes after header): **112 B EVERY press** = cap fix
+works ⇒ v11 = full dump (RAM cursor `0x1C140` + per-press 64 B slices, watchdog gate decisive);
+**48 B** = payload still absent after retry at any cap ⇒ drops are NOT a spin-length class.
+**v10 FIELD RESULT: 48 B on 2/4 presses (v9: 3/5, v8: 2/6) — cap 65535 changed NOTHING. The
+drops are hardware-LATCHED: the payload TX (4th TX of a rapid burst) misses a `usb_g_ep_write`
+hardware window and the miss persists across ≥65535 retries (~100 ms+ of spinning) — a
+state-latched drop, not a ring-drain class (§44.19). Routes (user picks): (a) v10c DELAY PROBE
+= same cave + ~2–5 ms busy-wait before the payload TX = latch-class discriminator; (b) v11
+BACKGROUND/TASK STREAMING = the true one-shot (console-task cave `0x01EA7722`+293 B collides
+with nordump `0x01EA779E`; TMRADD CREATE `0x01E248EC` field-UNVERIFIED; inline 2 MiB = ~33 s
+blocking = watchdog risk); (c) STOP at diagnostic closure (open/read/TX all PROVEN, inline
+~50–60 % per 64 B chunk).**
+ **User picked (a): v10c DELAY PROBE BUILT 2026-12-08 (§44.20) — busy-wait INSIDE the retry
+loop before EVERY payload TX attempt (`r8 = 65535` spin ≈1.5–5 ms) + cap 100 + read len 64
+(cave 170 B ends `0x01EA7848`); re-registered verdict: 112 B body EVERY press (5+) =
+timing/latch class CONFIRMED → v11 paced streaming; still 48 B = drain-task class → task
+emitter or STOP.**
 The driver primitives: `_norflash_open` @`0x01E4C478` (arg ignored, refcounted `open_cnt` RAM
 `0x66D3`, full init at 0 — JEDEC id/capacity/spi handle/cache) + `_norflash_close`
 @`0x01E4C972` (teardown only at 0). Read primitive = the app's own **`_norflash_read`
@@ -717,38 +737,75 @@ The driver primitives: `_norflash_open` @`0x01E4C478` (arg ignored, refcounted `
 objdump + SDK `norflash.c:355` + wrapper callers `0x01E4C5D8` r3=1 / `0x01E4CAF0` r3=0).
 **★ RETURN-VALUE GOTCHA (§44.14): `_norflash_read` (and the open/close tails) return the
 `mutex_post` RESULT, NOT a status** — the SPI path fully executes before the tail; any
-`if (r0 != 0)` bail is a success-path bail. Chains off the v2 cave: `serial_ptt`'s 8 B tail
-at `0x01EA7774` becomes `goto32` → cave @`0x01EA779E` (`work/ch44/nordump.S`; v2 bytes
+`if (r0 != 0)` bail is a success-path bail. **★ TX primitive `0x01E5BEF2` FULLY DECODED
+(§44.17): RETURNS BYTES WRITTEN — gates `[0x102F0+360]` CDC handle + `b[0x11AF88]&0x12==0x12`
+DTR|RTS; `mutex_pend(handle+16)`; loops `usb_g_ep_write` @`0x01E5BDD2` (ep table `0x0105CC`,
+FIFO ring cap `[ep+84]`, USB SFR `0x1E1800`) in ≤256 B chunks; ep_write returning 0 → BAILS, NO
+RETRY = the silent-drop mechanism — and §44.19 shows the zero is a **latched hardware-busy
+state**, immune to retry count/cap; ZLP after a full-256 final chunk —
+256 B TX = crash class in press context, AVOID.** Chains off the v2 cave: `serial_ptt`'s 8 B
+tail at `0x01EA7774` becomes `goto32` → cave @`0x01EA779E` (`work/ch44/nordump.S`; v2 bytes
 byte-identical when the option is off).
 **Lineage: v1 once-per-boot guard (RAM `0x1C030`) field-FAILED — cold RAM garbage tripped it
 (§44.8). v2 removed the guard; FIELD: header on EVERY press, ZERO payload (§44.9). v3 =
 preflight `[0x66C8]` + `ERR\n`; FIELD: `ERR` fast ⇒ ROOT CAUSE = device NOT OPEN at press
 time (§44.11). v4 = open/close around the loop; FIELD: `ERR` fast again — fail code
-invisible (§44.13). v5 = E-code diagnostic (2 B `E`+failing r0 low byte @RAM `0x1C040/41`);
-FIELD: `E` 0x02 — not a documented failure code ⇒ static re-proof that the driver returns
-the mutex_post result ⇒ v4/v5 bailed ON SUCCESS (§44.14). v6 = ignore all returns (pure
-streamer); FIELD 2026-12-06: header emitted, ZERO payload, radio CRASHED/rebooted at the
-press (dmesg USB disconnect + hub re-enumeration) — open failed, v6 ignored it ⇒ NULL-handle
-read faulted (§44.15). v7 = state-block probe (current).**
+invisible (§44.13). v5 = E-code diagnostic; FIELD: `E` 0x02 — not a documented failure code
+⇒ static re-proof that the driver returns the mutex_post result ⇒ v4/v5 bailed ON SUCCESS
+(§44.14). v6 = ignore all returns (pure streamer); FIELD: header then CRASH/reboot at press
+(§44.15). v7 = state-block probe; FIELD: 44 B = header + 16 B ctrl block then reboot —
+**OPEN PROVEN OK** (`flash_id` `0x00852018` / `capacity` `0x01000000` / handle 2) (§44.16).
+v8 = state-2 discriminator; FIELD 2026-12-06 **PARTIAL, ZERO crashes: read PROVEN — real
+JLFS payload (‘tone’ + ‘index.idx’ dir strings at `0x100000`, identical across deliveries =
+deterministic) arrived on 2/6 presses, silently dropped 4/6 = TX FIFO-race zero-return bail**
+(§44.17). v9 = retry loop (cap 300) on the 64 B payload TX; FIELD 2026-12-07 **PARTIAL, ZERO
+crashes: payload 3/5 presses (vs v8 2/6) — retry helps; the 300-try spin is shorter than one
+full-speed USB frame (1 ms) so it gives up before the FIFO ring drains** (§44.18). v10 = SAME
+cave, cap 65535 (6 B `li` form `c5 ff ff ff 00 00` — cave 160→162 B, ends `0x01EA7840`, window
+end `0x01EA7849`; str_hdr `0x01EA782A`, retry top `0x01EA7802`, done `0x01EA781A`); FIELD
+2026-12-07 **FAIL: payload 2/4 presses = ZERO improvement over cap 300 ⇒ cap/spin theory DEAD**.
+★ Static decode closing the question (§44.19): TX primitive `0x01E5BEF2` prologue `[--sp] =
+{rets, r9-r4}` **PRESERVES r4–r7** (retry-loop state safe — clobber class dead) and aborts on
+`usb_g_ep_write` ret==0 returning written-so-far; `usb_g_ep_write` `0x01E5BDD2` chunk =
+`umin([ep+84] cap, len)`, SFR `0x1E1800` busy-wait poll (~20001 iters, timeout marker 17) +
+status-retry (mask `0x4001`), memcpy to `ep->[20]` + HW kick; **SUCCESS = returns original len,
+FAILURE = 0** (`r0=0` @`0x01E5BEEC`). The payload TX misses a HW window and the miss is
+**LATCHED for the press** — 65535 retries never recover. **v10c BUILT 2026-12-08 (§44.20):
+busy-wait INSIDE the retry loop before EVERY payload TX attempt (`top:` loads `r8 = 65535`,
+spin ≈1.5–5 ms) + cap r5 65535→100 (worst-case press block < 1 s) + read len 256→64 (payload
+only sends the first 64 B anyway) — cave 170 B ends `0x01EA7848` (1 B spare), str_hdr
+`0x01EA7832`; r9 TX-VA persist trick DEAD (`_norflash_read` prologue clobbers r9 = r4+24
+scratch); oracle `as` REJECTS a direct `goto imm` tail; size math 162−4−2+14 = 170 B. Sim 7/7
+needs `--max-steps 600000` (delay spins ≈263K steps). RECOGNITION FIX: `_nd_w` is dynamic →
+v1/v4/v5 bare `[:_nd_w]` legacy states went UNKNOWN at the 170 B window; fixed to ljust
+(tails verified all-zero). UNTESTED. Radio holds v10 `319b21b2…` until v10c is flashed.
+**Current: v10c (FIELD FLAKY §44.21).**
 **★ Fire path = the plain-PTT-action press — build with `--PTT=PTT` from a STOCK base**
 (`--PTT=BT-PTT` never reaches `serial_ptt`; building from a remapped base does not revert,
 §44.4a). `cat /dev/ttyACM0` must run BEFORE the press — a closed-port press is a harmless
 silent no-op (cdc gates). Capture + verify: `work/ch44_nor_capture.sh` (multi-dump aware).
-Verification: oracle byte-exact, **jl_sim 6/6** (`work/ch44/nordump_sim.sh` + TX-recording
-stub `work/ch44/stx.S` + close-recording stub `work/ch44/stc.S`; open/read stubs returning
-r0=2 are ignored by the cave), both suites 0 failures; `--show` recognizes v7 native +
-`nordump_v6`/`nordump_v5`/`nordump_v4`/`nordump_v3`/`nordump_v2`/`nordump_v1` legacy states
-(+ `serialhello_nordump_v1..v6` composites). Image `work/ch44_nordump7.bin` sha `2cebaf93…` =
-stock `Dumps/dump_internal.bin` + `--bt 4 --PTT=PTT --PTT2=BT-PTT2 --OD-PTT=PTT --conn-num=2
---no-kick --force-page-scan --force-role-keep --no-disconnect-13 --no-pairing-kick
---serial-hello --nor-dump`; stage `work/ch44_nordump7.sh` (writes sector `0x0AC000` only —
-121 B — vs the v6 image on the radio, VM identical) + card `work/ch44_nordump7_c.sh`
-(BINARY capture; auto-decodes the ctrl block + verdict table; T2 = alive-after-probe
-watchdog gate). v6 `work/ch44_nordump6.bin` `cf53070c…` (crashes on press), v5
-`work/ch44_nordump5.bin` `23ef5f18…`, v4 `work/ch44_nordump4.bin` `d0902aad…`, v3
-`work/ch44_nordump3.bin` `3905c9b7…`, v2 `work/ch44_nordump2.bin` `307dde78…` and v1
-`work/ch44_nordump.bin` `405c13f2…` kept as legacy states. Full design:
-[findings/44](../findings/44-cdc-nor-dump.md).
+Verification: oracle byte-exact, **jl_sim 7/7** (`work/ch44/nordump_sim.sh` + TX-recording
+stub `work/ch44/stx.S` + close-recording stub `work/ch44/stc.S` + returning stub
+`work/ch44/stx9.S` + FLAKY first-fail stub `work/ch44/stxf.S` exercising the retry; open/read
+stubs returning r0=2 are ignored by the cave), both suites 0 failures; `--show` recognizes v10c
+native + `nordump_v10`/`nordump_v9`/`nordump_v8`/`nordump_v7`/`nordump_v6`/`nordump_v5`/
+`nordump_v4`/`nordump_v3`/`nordump_v2`/`nordump_v1` legacy states (+ `serialhello_nordump_v1..v10`
+composites; ALL legacy nordump payloads are `.ljust`-padded to the 170 B window — the v1/v4/v5
+bare-slice forms broke recognition when the window grew, §44.20). Image
+`work/ch44_nordump10c.bin` sha `984a4361…` = stock `Dumps/dump_internal.bin` + `--bt 4
+--PTT=PTT --PTT2=BT-PTT2 --OD-PTT=PTT --conn-num=2 --no-kick --force-page-scan
+--force-role-keep --no-disconnect-13 --no-pairing-kick --serial-hello --nor-dump`; stage
+`work/ch44_nordump10c.sh` (writes sector `0x0AC000` only — 111 B — vs the v10 image on the radio,
+VM identical) + card `work/ch44_nordump10c_c.sh` (BINARY capture; 8-press gate + embedded
+per-press byte analyzer decoding BOTH 24 B state blocks + payload verdict). v10
+`work/ch44_nordump10.bin` `319b21b2…` (payload 2/4 — FAIL), v9
+`work/ch44_nordump9.bin` `c7efe907…` (payload 3/5), v8
+`work/ch44_nordump8.bin` `4c58fd4c…` (payload flaky 2/6), v7
+`work/ch44_nordump7.bin` `2cebaf93…` (press reboots), v6 `work/ch44_nordump6.bin`
+`cf53070c…` (crashes on press), v5 `work/ch44_nordump5.bin` `23ef5f18…`, v4
+`work/ch44_nordump4.bin` `d0902aad…`, v3 `work/ch44_nordump3.bin` `3905c9b7…`, v2
+`work/ch44_nordump2.bin` `307dde78…` and v1 `work/ch44_nordump.bin` `405c13f2…` kept as
+legacy states. Full design: [findings/44](../findings/44-cdc-nor-dump.md).
 
 ### `--serial-console` (ch. 45 full-duplex debug console over `/dev/ttyACM0`, v3b FIELD-PASSED 2026-12-04 — the console WORKS)
 

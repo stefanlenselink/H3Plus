@@ -951,6 +951,11 @@ SERIAL2_TAIL_NEW = (encode_goto32(TAIL_VFO_VA,
                                   SERIAL2_CAVE_VA + SERIAL2_PTT_OFF)
                     + b"\x00\x00")
 assert len(SERIAL2_TAIL_NEW) == 6
+# v11 (ch. 44): tailvfo redirects to the stub entry_b (arm + fire), not
+# serial_ptt - the stub replays this 6 B and falls into TAIL_B itself.
+NORDUMP_V11_TAIL_NEW = (encode_goto32(TAIL_VFO_VA, 0x01EA772E)
+                        + b"\x00\x00")
+assert len(NORDUMP_V11_TAIL_NEW) == 6
 
 # ---- ch. 44 res_nor dump (--nor-dump, findings/44) --------------------------
 # One-shot dump of the FULL external NOR (res_nor, flash 0x100000..0x300000,
@@ -1012,15 +1017,151 @@ assert len(SERIAL2_TAIL_NEW) == 6
 # reached, state-TX args 0x66C0/16 + read args, open r0=2 ignored -> read
 # reached, e2e payload TX + tail, chain). UNTESTED on hardware.
 NORDUMP_CAVE_VA = 0x01EA779E
+# v7 FIELD 2026-12-06 (findings/44 SS44.16): 44 B = header + 16 B state
+# block, then REBOOT (dmesg USB re-enumeration) — DECODE flash_id
+# 0x00852018 / capacity 0x01000000 / spi handle 2 = OPEN PROVEN OK in press
+# ctx; crash is at the read OR the 256 B payload TX (TX only ever proven
+# <=22 B here). v8 = STATE-2 DISCRIMINATOR: 24 B state TX (adds spi_num
+# b[0x66D0]/r_width b[0x66D1]/open_cnt b[0x66D3]), read, 24 B state TX
+# AGAIN, then a 64 B payload TX. Verdicts: 52 B + reboot = read faulted;
+# 76 B + reboot = read OK, crash at 64 B TX (chunk-size wall -> deferred
+# hello2-safe emit, ch. 43 SS43.11); 140 B alive = all primitives work ->
+# full dump in 64 B chunks. Cave 140 B ends 0x01EA782A (window end
+# 0x01EA7849), oracle-clean, jl_sim 6/6. UNTESTED on hardware.
+# v8 FIELD 2026-12-06 (findings/44 SS44.17): PARTIAL, zero crashes. Read
+# PROVEN (state-2 arrived + 64 B REAL JLFS payload: "tone"/"index.idx" dir
+# strings at 0x100000, deterministic) but the payload delivered only 2/6 presses
+# = SILENT DROP. TX primitive 0x01E5BEF2 full decode: returns BYTES WRITTEN,
+# bails when usb_g_ep_write returns 0 (FIFO ring full) with NO RETRY = the drop
+# class. v9 = v8 flow + RETRY LOOP: TX(0, buf+written, 64-written) until
+# written==64, cap r5=300 tries (closed port = instant 0 returns -> capped
+# spin, harmless). Verdicts: 112 B after header EVERY press = retry works ->
+# v10 full dump 32768x64 B chunks (T2 watchdog gate); payload still absent
+# = not the zero-return class -> deferred hello2-safe emit (ch. 43 SS43.11,
+# TX-start 0x01E794A2). Cave work/ch44/nordump.S: 160 B ends 0x01EA783E
+# (window end 0x01EA7849), oracle-clean, jl_sim 7/7 (hdr/open/read args,
+# open-r0-ignored, FLAKY-stub retry->complete, single-shot e2e, chain).
+# v9 FIELD 2026-12-07 (findings/44 SS44.18): payload 3/5 presses (v8: 2/6),
+# zero crashes, state blocks healthy every press (fid 0x00852018/cap
+# 0x01000000/handle 2, open_cnt +1/press). Retry helps but the cap-300 spin
+# is shorter than one full-speed USB frame (1 ms) = drain window too short.
+# v10 = SAME cave, cap 65535 (4 B mod-imm 45e02c01 becomes the 6 B li form
+# c5 ff ff ff 00 00) so the cave grows
+# 160 -> 162 B, ends 0x01EA7840 (window 0x01EA7849, 9 B spare); str_hdr
+# 0x01EA782A, retry top 0x01EA7802, done 0x01EA781A. Closed-port worst case
+# ~30-60 ms capped spin = harmless. jl_sim 7/7. UNTESTED.
+# v10 FIELD 2026-12-07 (findings/44 SS44.19): FAIL - payload 2/4 presses
+# (v9: 3/5, v8: 2/6) = cap 65535 ZERO improvement => cap/spin theory DEAD.
+# TX primitive 0x01E5BEF2 preserves r4-r7 (loop sound); usb_g_ep_write
+# returns len on success / 0 on failure; 65535 immediate retries never
+# recover => the payload-TX drop is hardware-LATCHED per press, not a
+# drain class. v10c = v10 + in-loop busy-wait DELAY (r8 spin N=65535
+# ~1.5-5 ms) before EVERY payload attempt + cap 100 + read len 64
+# (saves 2 B): cave 170 B ends 0x01EA7848 (window 0x01EA7849, 1 B spare),
+# str_hdr 0x01EA7832, delay li 0x01EA77FC / sub 0x01EA7802 / br 0x01EA7806.
+# Discriminator: payload EVERY press = timing/latch class confirmed ->
+# paced v11; still dropping = drain-task class -> task emitter or stop.
+# jl_sim 7/7 (M5/M6 --max-steps 600000 for the 2x65535 delay spins).
+# UNTESTED.
+NORDUMP_V10C_CAVE_BYTES = bytes.fromhex(
+    "67044020c1ff3278ea014236c3fff2bee501c300c3ff78c4e401c3004020"
+    "41e0c0664238c3fff2bee501c30060e08009c1ff40c0010052204320c6ff"
+    "86c3e401c600402041e0c0664238c3fff2bee501c30044205d24c7ff40c0"
+    "01005620c8ffffff0000f8e0018088f8fc014020711d621fc3fff2bee501"
+    "c300441c06e80240fd3ff54d470450ee470780a7c3ff565ee701d3004e4f"
+    "5244554d5020313030303030203230303030300a"
+)
+assert len(NORDUMP_V10C_CAVE_BYTES) == 170
+assert NORDUMP_CAVE_VA + len(NORDUMP_V10C_CAVE_BYTES) <= 0x01EA7849
+assert NORDUMP_V10C_CAVE_BYTES.endswith(b"NORDUMP 100000 200000\n")
+# v11 payload = TASK EMITTER (user picked route (i) after the v10/v10c field
+# verdict SS44.19-SS44.21: drops are hardware-LATCHED per press, immune to
+# retry count (65535) AND delay (1.5-5 ms) -> the EP drain needs a task
+# context the press path never runs in). The emitter streams 16 x 64 B per
+# invocation from the CDC polling task behind rx2hook 0x01E717D4, then
+# returns (task loop yields -> drain runs). Press-side stub = the serial2
+# slot payload below. jl_sim 10/10 (work/ch44/v11_sim.sh). UNTESTED.
 NORDUMP_CAVE_BYTES = bytes.fromhex(
+    "d8e8ff03c9ff84c0010050ee900080f84402c9ff80c00100d0ec904004e1"
+    "004460e0405984e9015004815416d0ec9940d0ec9000d0ec981081e90100"
+    "049fc9ff40c00100d0ec9004911652204320c8ff86c3e401c800c9ff40c0"
+    "0100402091165220c3fff2bee501c300d0ec9004d020d0ec9104d0ec9814"
+    "81e9e101c9ff80c00100d0ec900060e0405985e90600c9ff84c00100c014"
+    "52ee9080d4e8ff0301174221c3ffd817e701d300"
+)
+assert len(NORDUMP_CAVE_BYTES) == 170
+assert NORDUMP_CAVE_VA + len(NORDUMP_CAVE_BYTES) <= 0x01EA7849
+assert NORDUMP_CAVE_BYTES[:2] == bytes.fromhex("d8e8")        # push {r9-r0}
+assert NORDUMP_CAVE_BYTES[-12:-10] == bytes.fromhex("0117")   # replay r1=r0.b0
+assert NORDUMP_CAVE_BYTES[-10:-8] == bytes.fromhex("4221")    # replay r2=1
+# v11 press-side STUB (serial2 slot 0x01EA7722..0x01EA779D): entry_a =
+# serialhook passthrough (replay r0 = b[r7+0x47], resume 0x01E794A6 - stock
+# semantics; NO arm on BT-PTT/BT-PTT2 presses, variant strings dropped);
+# entry_b @+0x0C = tailvfo fire path (arm cursor 0x1C080 := 0x100000 +
+# flag 0x1C084 := 1 + open + TX "Hello" + replay TAIL_VFO -> TAIL_B).
+# 78 B + 45 B zero pad = 123 B slot. str "Hello" @0x01EA776A.
+NORDUMP_V11_STUB_CAVE_BYTES = bytes.fromhex(
+    "50ee7704c3ffa694e701d3006704c3ff80c0010060e08009b0604021b844c3ff"
+    "78c4e401c3004020c1ff6a77ea014236c3fff2bee501c300470450ee470780a7"
+    "c3ff565ee701d3004e4f5244554d5020313030303030203230303030300a"
+) + b"\x00" * 29
+assert len(NORDUMP_V11_STUB_CAVE_BYTES) == 123
+assert NORDUMP_V11_STUB_CAVE_BYTES[:4] == SERIAL2_HOOK_NATIVE  # entry_a replay
+assert NORDUMP_V11_STUB_CAVE_BYTES[0x0C] == 0x67               # entry_b push
+assert NORDUMP_V11_STUB_CAVE_BYTES[0x48:0x5E] == b"NORDUMP 100000 200000\n"  # hdr @0x1EA776A
+# v10 payload (RETRY PROBE cap 65535) - FLASHED 2026-12-07 (stage),
+# FIELD FAIL 2026-12-07: payload 2/4 presses = cap theory DEAD, drops
+# are hardware-LATCHED per press (findings/44 SS44.19); recognition-only.
+NORDUMP_V10_CAVE_BYTES = bytes.fromhex(
+    "67044020c1ff2a78ea014236c3fff2bee501c300c3ff78c4e401c3004020"
+    "41e0c0664238c3fff2bee501c30060e08009c1ff40c0010042e000014320"
+    "c6ff86c3e401c600402041e0c0664238c3fff2bee501c3004420c5ffffff"
+    "0000c7ff40c0010056204020711d621fc3fff2bee501c300441c06e80240"
+    "fd3ff554470450ee470780a7c3ff565ee701d3004e4f5244554d50203130"
+    "30303030203230303030300a"
+)
+assert len(NORDUMP_V10_CAVE_BYTES) == 162
+assert NORDUMP_CAVE_VA + len(NORDUMP_V10_CAVE_BYTES) <= 0x01EA7849
+assert NORDUMP_V10_CAVE_BYTES.endswith(b"NORDUMP 100000 200000\n")
+# v9 payload (RETRY PROBE, cap r5=300) - FLASHED 2026-12-07 (stage),
+# FIELD: payload 3/5 presses (v8: 2/6) - retry helps but the 300-try spin
+# is shorter than one full-speed USB frame (1 ms) needed to drain the ep
+# FIFO ring; zero crashes; recognition-only so --show stays clean.
+NORDUMP_V9_CAVE_BYTES = bytes.fromhex(
+    "67044020c1ff2878ea014236c3fff2bee501c300c3ff78c4e401c3004020"
+    "41e0c0664238c3fff2bee501c30060e08009c1ff40c0010042e000014320"
+    "c6ff86c3e401c600402041e0c0664238c3fff2bee501c300442045e02c01"
+    "c7ff40c0010056204020711d621fc3fff2bee501c300441c06e80240fd3f"
+    "f554470450ee470780a7c3ff565ee701d3004e4f5244554d502031303030"
+    "3030203230303030300a"
+)
+assert len(NORDUMP_V9_CAVE_BYTES) == 160
+assert NORDUMP_CAVE_VA + len(NORDUMP_V9_CAVE_BYTES) <= 0x01EA7849
+assert NORDUMP_V9_CAVE_BYTES.endswith(b"NORDUMP 100000 200000\n")
+# v8 payload (STATE-2 discriminator) - FLASHED 2026-12-06 (stage), FIELD
+# partial: read PROVEN, 64 B payload 2/6 presses (FIFO-race silent drop,
+# TX returns bytes-written + bails on zero, no retry); zero crashes;
+# recognition-only so --show stays clean on the v8 image.
+NORDUMP_V8_CAVE_BYTES = bytes.fromhex(
+    "67044020c1ff1478ea014236c3fff2bee501c300c3ff78c4e401c3004020"
+    "41e0c0664238c3fff2bee501c30060e08009c1ff40c0010042e000014320"
+    "c6ff86c3e401c600402041e0c0664238c3fff2bee501c3004020c1ff40c0"
+    "01005220c3fff2bee501c300470450ee470780a7c3ff565ee701d3004e4f"
+    "5244554d5020313030303030203230303030300a")
+assert len(NORDUMP_V8_CAVE_BYTES) == 140
+# v7 payload (STATE-BLOCK PROBE, 16 B ctrl block) - FLASHED 2026-12-06
+# (stage), FIELD: 44 B = header + 16 B state block then REBOOT at the
+# read-or-payload TX; DECODE flash_id 0x00852018 / capacity 0x01000000 /
+# handle 2 = OPEN PROVEN OK in press ctx (findings/44 SS44.16); v8 adds a
+# second state TX after the read + a 64 B payload TX to discriminate;
+# recognition-only so --show stays clean on the v7 image.
+NORDUMP_V7_CAVE_BYTES = bytes.fromhex(
     "67044020c1ff0678ea014236c3fff2bee501c300c3ff78c4e401c3004020"
     "41e0c0664230c3fff2bee501c30060e08009c1ff40c0010042e000014320"
     "c6ff86c3e401c6004020c1ff40c0010042e00001c3fff2bee501c3004704"
     "50ee470780a7c3ff565ee701d3004e4f5244554d50203130303030302032"
     "30303030300a")
-assert len(NORDUMP_CAVE_BYTES) == 126
-assert NORDUMP_CAVE_VA + len(NORDUMP_CAVE_BYTES) <= 0x01EA7849
-assert NORDUMP_CAVE_BYTES.endswith(b"NORDUMP 100000 200000\n")
+assert len(NORDUMP_V7_CAVE_BYTES) == 126
 # v6 payload (pure streamer) - FLASHED 2026-12-06 (stage), FIELD: header then
 # CRASH/reboot at the press (dmesg USB disconnect + hub EMI re-enable), zero
 # payload = open FAILED (v5 E 0x02 was open's return), the ignored non-zero
@@ -1152,6 +1293,8 @@ RX2HOOK_NATIVE = bytes.fromhex("01174221")  # r1 = r0.b0 (u); r2 = 1
 RX2HOOK_RESUME = 0x01E717D8                  # 04 8c  goto 24
 RX2HOOK_NEW = encode_goto32(RX2HOOK_VA, CONSOLE_CAVE_VA + 0x34)
 assert len(RX2HOOK_NEW) == 4 and RX2HOOK_NEW == bytes.fromhex("c1eabfaf")
+RX2HOOK_NORDUMP = encode_goto32(RX2HOOK_VA, NORDUMP_CAVE_VA)  # ch. 44 v11
+assert len(RX2HOOK_NORDUMP) == 4
 
 # ---- ch. 37 compiled-C bind route v3 (--bind-c, findings/37 SS37.10-37.11) --
 # v1 field-FAILED (SS37.7/37.8): the joiner-addr guard could not tell WHICH
@@ -4334,10 +4477,11 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
         "desc": "code cave @0x%08X: USB CDC 'Hello' strings on PTT/BT-PTT/"
                 "BT-PTT2 press (ch. 43 v2)" % SERIAL2_CAVE_VA,
         "va": SERIAL2_CAVE_VA,
-        "new": ((NORDUMP_SERIAL2_CAVE_BYTES if nor_dump else SERIAL2_CAVE_BYTES)
+        "new": ((NORDUMP_V11_STUB_CAVE_BYTES if nor_dump else SERIAL2_CAVE_BYTES)
                 if serial_hello else b"\x00" * _sh_w),
         "states": {"native": b"\x00" * _sh_w, "serialhello": SERIAL2_CAVE_BYTES,
                    "serialhello_nordump": NORDUMP_SERIAL2_CAVE_BYTES,
+                   "serialhello_nordump_v11": NORDUMP_V11_STUB_CAVE_BYTES,
                    "serialhello_v1": SERIAL_CAVE_BYTES.ljust(_sh_w, b"\x00"),
                    # recognition only: other cave options occupy this base
                    "ledprobe": LEDPROBE_FIRE_BYTES + b"\x00" * (_sh_w - 44),
@@ -4363,6 +4507,12 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
                                           "--nor-dump chain: serial_ptt tail "
                                           "goto32 0x01EA779E (nordump cave); "
                                           "all other paths identical",
+                   "serialhello_nordump_v11": "v11 task-emitter stub: "
+                                          "entry_a passthrough (serialhook "
+                                          "0x01E794A2) + entry_b arm/TAIL_B "
+                                          "replay (tailvfo 0x01E75E50 -> "
+                                          "+0x0C); serial2 variant strings "
+                                          "dropped (dump = main-PTT only)",
                    "serialhello": "serial Hello cave v2: TX-start-hook entry "
                                   "send 'Hello BT-PTT(2)' via 0x01E5BEF2 -> "
                                   "resume 0x01E794A6; 'Hello' entry at "
@@ -4388,7 +4538,7 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
                          "(mutually exclusive)",
                    "r1b": "ch. 30 R1-b cave occupies this window "
                           "(mutually exclusive)"},
-        "target": ("serialhello_nordump" if (serial_hello and nor_dump)
+        "target": ("serialhello_nordump_v11" if (serial_hello and nor_dump)
                    else "serialhello" if serial_hello else "native"),
         "ctx_va": SERIAL_CAVE_VA,
         "ctx_base": b"\x00" * _sh_w,
@@ -4404,27 +4554,33 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
     _nd_w = len(NORDUMP_CAVE_BYTES)
     patches["nordumpcave"] = {
         "desc": "res_nor dump cave @0x%08X: 2 MiB external-NOR dump over "
-                "USB CDC on every main-PTT press (ch. 44 v7)" % NORDUMP_CAVE_VA,
+                "USB CDC, task-context emitter (ch. 44 v11)" % NORDUMP_CAVE_VA,
         "va": NORDUMP_CAVE_VA,
         "new": NORDUMP_CAVE_BYTES if nor_dump else b"\x00" * _nd_w,
         "states": {
             "native": b"\x00" * _nd_w,
             "nordump": NORDUMP_CAVE_BYTES,
-            "nordump_v1": NORDUMP_V1_CAVE_BYTES[:_nd_w],
-            "nordump_v2": NORDUMP_V2_CAVE_BYTES[:_nd_w],
-            "nordump_v3": NORDUMP_V3_CAVE_BYTES[:_nd_w],
-            "nordump_v4": NORDUMP_V4_CAVE_BYTES[:_nd_w],
-            "nordump_v5": NORDUMP_V5_CAVE_BYTES[:_nd_w],
-            "nordump_v6": NORDUMP_V6_CAVE_BYTES[:_nd_w],
+            "nordump_v1": NORDUMP_V1_CAVE_BYTES.ljust(_nd_w, b"\x00")[:_nd_w],
+            "nordump_v2": NORDUMP_V2_CAVE_BYTES.ljust(_nd_w, b"\x00")[:_nd_w],
+            "nordump_v3": NORDUMP_V3_CAVE_BYTES.ljust(_nd_w, b"\x00")[:_nd_w],
+            "nordump_v4": NORDUMP_V4_CAVE_BYTES.ljust(_nd_w, b"\x00")[:_nd_w],
+            "nordump_v5": NORDUMP_V5_CAVE_BYTES.ljust(_nd_w, b"\x00")[:_nd_w],
+            "nordump_v6": NORDUMP_V6_CAVE_BYTES.ljust(_nd_w, b"\x00")[:_nd_w],
+            "nordump_v7": NORDUMP_V7_CAVE_BYTES.ljust(_nd_w, b"\x00")[:_nd_w],
+            "nordump_v8": NORDUMP_V8_CAVE_BYTES.ljust(_nd_w, b"\x00")[:_nd_w],
+            "nordump_v9": NORDUMP_V9_CAVE_BYTES.ljust(_nd_w, b"\x00")[:_nd_w],
+            "nordump_v10": NORDUMP_V10_CAVE_BYTES.ljust(_nd_w, b"\x00")[:_nd_w],
+            "nordump_v10c": NORDUMP_V10C_CAVE_BYTES.ljust(_nd_w, b"\x00")[:_nd_w],
         },
         "labels": {
             "native": "all-zero stock free space (no --nor-dump cave)",
-            "nordump": "ch. 44 --nor-dump v7 STATE-BLOCK PROBE: main-PTT press "
-                       "emits header + 16 B RAW norflash ctrl block RAM 0x66C0 "
-                       "(flash_id|capacity|spi handle|spi_num|r_width|pad|open_cnt) "
-                       "+ ONE 256 B read of 0x100000 then tail; open 0x01E4C478 "
-                       "r0 ignored; NO loop/close/err path; diagnose open/read "
-                       "state after v6 field crash (UNTESTED)",
+            "nordump": "ch. 44 --nor-dump v11 TASK EMITTER (UNTESTED): "
+                       "press stub (serial2 slot) arms + this emitter runs "
+                       "in the CDC polling task behind rx2hook 0x01E717D4: "
+                       "16 x 64 B per invocation (read+TX, r9 reloaded "
+                       "after the clobbering read), task-loop yields "
+                       "between = EP drain runs; fixes the v10c LATCHED "
+                       "per-press drop (SS44.21); jl_sim 10/10",
             "nordump_v1": "ch. 44 --nor-dump v1 (guard-byte RAM 0x1C030 "
                           "design, flashed 2026-12-04, field-PARTIAL: cold "
                           "RAM garbage tripped the guard, dump never "
@@ -4448,8 +4604,34 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
                           "mutually exclusive)",
             "nordump_v6": "ch. 44 --nor-dump v6 (pure streamer, ignores driver "
                        "returns; flashed 2026-12-06, field: header then "
-                       "CRASH/reboot at press = open failed, NULL-handle read "
-                       "fault; superseded, mutually exclusive)",
+                       "CRASH/reboot at press; v7 decode later PROVED open OK "
+                       "— crash at read-or-256 B payload TX; superseded, "
+                       "mutually exclusive)",
+            "nordump_v7": "ch. 44 --nor-dump v7 (16 B state-block probe; "
+                       "flashed 2026-12-06, field: 44 B header+state then "
+                       "REBOOT at read-or-payload TX; flash_id 0x00852018/"
+                       "capacity 0x01000000/handle 2 = OPEN PROVEN OK; "
+                       "superseded, mutually exclusive)",
+            "nordump_v8": "ch. 44 --nor-dump v8 (STATE-2 "
+                       "discriminator; flashed 2026-12-06, field PARTIAL: "
+                       "read PROVEN + real JLFS payload but 2/6 presses "
+                       "(FIFO-race silent drop, no retry in TX primitive); "
+                       "zero crashes; superseded by v9 retry loop, "
+                       "mutually exclusive)",
+            "nordump_v9": "ch. 44 --nor-dump v9 (RETRY PROBE cap 300; "
+                       "flashed 2026-12-07, field: payload 3/5 presses, "
+                       "zero crashes - retry helps, spin cap too short; "
+                       "superseded by v10 cap 65535, mutually exclusive)",
+            "nordump_v10": "ch. 44 --nor-dump v10 (RETRY PROBE cap "
+                       "65535; flashed 2026-12-07, field: payload 2/4 "
+                       "presses = cap theory DEAD - drops are "
+                       "hardware-LATCHED per press; superseded by v10c "
+                       "delay probe, mutually exclusive)",
+            "nordump_v10c": "ch. 44 --nor-dump v10c DELAY PROBE (flashed "
+                       "2026-12-08, field FLAKY 2/4 - delay zero effect = "
+                       "NOT timing class, drops LATCHED per press; "
+                       "superseded by v11 task emitter, mutually "
+                       "exclusive)",
         },
         "target": "nordump" if nor_dump else "native",
         "ctx_va": NORDUMP_CAVE_VA,
@@ -4520,18 +4702,24 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
         "desc": "current-VFO tail @0x%08X: serial 'Hello' on plain-PTT "
                 "press (ch. 43)" % TAIL_VFO_VA,
         "va": TAIL_VFO_VA,
-        "new": SERIAL2_TAIL_NEW if serial_hello
-               else bytes.fromhex("50ee470780a7"),
+        "new": (NORDUMP_V11_TAIL_NEW if (serial_hello and nor_dump)
+                else SERIAL2_TAIL_NEW if serial_hello
+                else bytes.fromhex("50ee470780a7")),
         "states": {"stock": bytes.fromhex("50ee470780a7"),
                    "serialhello": SERIAL2_TAIL_NEW,
+                   "serialhello_nordump_v11": NORDUMP_V11_TAIL_NEW,
                    "serialhello_v1": SERIAL_TAIL_NEW},
         "labels": {"stock": "r0 = b[r4+0x77] >> 7 (current VFO), falls "
                             "into the TX-start tail",
                    "serialhello": "goto32 serial_ptt v2 (send 'Hello\\n', "
                                   "replay this 6 B, fall into TAIL_B)",
+                   "serialhello_nordump_v11": "goto32 v11 stub entry_b "
+                                  "@0x01EA772E (arm stream + header TX + "
+                                  "replay this 6 B, fall into TAIL_B)",
                    "serialhello_v1": "goto32 serial_ptt v1 (legacy ch. 43 v1 "
                                      "cave layout)"},
-        "target": "serialhello" if serial_hello else "stock",
+        "target": ("serialhello_nordump_v11" if (serial_hello and nor_dump)
+                   else "serialhello" if serial_hello else "stock"),
         "ctx_va": TAIL_VFO_VA,
         "ctx_base": bytes.fromhex("50ee470780a7"),
         "ctx_variant": _ctx_variant_fn(TAIL_VFO_VA, TAIL_VFO_VA,
@@ -4575,6 +4763,7 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
     # mirror sibling states). v2 payload + legacy v1 payload both taught.
     for _shk, _shp in (("serialhello", SERIAL2_CAVE_BYTES),
                        ("serialhello_nordump", NORDUMP_SERIAL2_CAVE_BYTES),
+                       ("serialhello_nordump_v11", NORDUMP_V11_STUB_CAVE_BYTES),
                        ("serialhello_v1", SERIAL_CAVE_BYTES)):
         for _shn, _shq in patches.items():
             if _shq.get("kind") == "multi" or "ctx_va" not in _shq:
@@ -4587,17 +4776,22 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
                 _shb = _shp[_o:_o + _shw]
                 if len(_shb) < _shw:
                     _shb += b"\x00" * (_shw - len(_shb))
-                if _shk == "serialhello_nordump":
+                if _shk in ("serialhello_nordump", "serialhello_nordump_v11"):
                     # the nordump cave rides at 0x01EA779E inside wider
                     # sibling ctx windows -> composite it into the state
+                    # (version-matched: the v10c-era state pairs the v10c
+                    # emitter, the v11 state pairs the v11 emitter)
+                    _ndp2 = (NORDUMP_V10C_CAVE_BYTES
+                             if _shk == "serialhello_nordump"
+                             else NORDUMP_CAVE_BYTES)
                     _s = max(0, NORDUMP_CAVE_VA - _shv)
                     _e = min(_shw, NORDUMP_CAVE_VA + _nd_w - _shv)
                     if _s < _e:
                         _shb = (_shb[:_s]
-                                + NORDUMP_CAVE_BYTES[_shv + _s
-                                                     - NORDUMP_CAVE_VA:
-                                                     _shv + _e
-                                                     - NORDUMP_CAVE_VA]
+                                + _ndp2[_shv + _s
+                                        - NORDUMP_CAVE_VA:
+                                        _shv + _e
+                                        - NORDUMP_CAVE_VA]
                                 + _shb[_e:])
                 _shq["states"].setdefault(_shk, _shb)
                 _shq["labels"].setdefault(
@@ -4794,7 +4988,9 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
             ("serialhello", SERIAL2_CAVE_BYTES),
             ("serialhello_v1", SERIAL_CAVE_BYTES),
             ("serialhello_nordump",
-             NORDUMP_SERIAL2_CAVE_BYTES + NORDUMP_CAVE_BYTES),
+             NORDUMP_SERIAL2_CAVE_BYTES + NORDUMP_V10C_CAVE_BYTES),
+            ("serialhello_nordump_v11",
+             NORDUMP_V11_STUB_CAVE_BYTES + NORDUMP_CAVE_BYTES),
             ("serialhello_nordump_v3",
              NORDUMP_SERIAL2_CAVE_BYTES + NORDUMP_V3_CAVE_BYTES),
             ("serialhello_nordump_v4",
@@ -4803,6 +4999,14 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
              NORDUMP_SERIAL2_CAVE_BYTES + NORDUMP_V5_CAVE_BYTES),
             ("serialhello_nordump_v6",
              NORDUMP_SERIAL2_CAVE_BYTES + NORDUMP_V6_CAVE_BYTES),
+            ("serialhello_nordump_v7",
+             NORDUMP_SERIAL2_CAVE_BYTES + NORDUMP_V7_CAVE_BYTES),
+            ("serialhello_nordump_v8",
+             NORDUMP_SERIAL2_CAVE_BYTES + NORDUMP_V8_CAVE_BYTES),
+            ("serialhello_nordump_v9",
+             NORDUMP_SERIAL2_CAVE_BYTES + NORDUMP_V9_CAVE_BYTES),
+            ("serialhello_nordump_v10",
+             NORDUMP_SERIAL2_CAVE_BYTES + NORDUMP_V10_CAVE_BYTES),
             ("ledprobe", LEDPROBE_FIRE_BYTES),
             ("gated", GATE_CAVE2_IMG),
             ("inchrdl", INCHRDL_CAVE_BYTES),
@@ -4888,12 +5092,17 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
                 "polling-loop task FUN_01e71734 (r0=n, r5=buf) - the LIVE RX "
                 "path in normal mode, ch. 45 console v3 hook" % RX2HOOK_VA,
         "va": RX2HOOK_VA,
-        "new": RX2HOOK_NEW if serial_console else RX2HOOK_NATIVE,
-        "states": {"native": RX2HOOK_NATIVE, "serialconsole": RX2HOOK_NEW},
+        "new": (RX2HOOK_NORDUMP if nor_dump
+                else RX2HOOK_NEW if serial_console else RX2HOOK_NATIVE),
+        "states": {"native": RX2HOOK_NATIVE, "serialconsole": RX2HOOK_NEW,
+                   "nordump_stream": RX2HOOK_NORDUMP},
         "labels": {"native": "r1 = r0.b0 (u); r2 = 1 (source tag)",
                    "serialconsole": "goto32 console rx2_entry @0x01EA7756 "
-                                    "(stub replays both, resume 0x01E717D8)"},
-        "target": "serialconsole" if serial_console else "native",
+                                    "(stub replays both, resume 0x01E717D8)",
+                   "nordump_stream": "goto32 v11 nordump emitter @0x01EA779E "
+                                     "(replays both, resume 0x01E717D8)"},
+        "target": ("nordump_stream" if nor_dump
+                   else "serialconsole" if serial_console else "native"),
         "ctx_va": RX2HOOK_VA,
         "ctx_base": RX2HOOK_NATIVE,
         "ctx_variant": _ctx_variant_fn(RX2HOOK_VA, RX2HOOK_VA, RX2HOOK_NATIVE),
@@ -4911,7 +5120,9 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
             ("nordump_v2", NORDUMP_CAVE_VA, NORDUMP_V2_CAVE_BYTES),
             ("nordump_v3", NORDUMP_CAVE_VA, NORDUMP_V3_CAVE_BYTES),
             ("serialhello_nordump", SERIAL2_CAVE_VA,
-             NORDUMP_SERIAL2_CAVE_BYTES + b"\x00" + NORDUMP_CAVE_BYTES),
+             NORDUMP_SERIAL2_CAVE_BYTES + b"\x00" + NORDUMP_V10C_CAVE_BYTES),
+            ("serialhello_nordump_v11", SERIAL2_CAVE_VA,
+             NORDUMP_V11_STUB_CAVE_BYTES + b"\x00" + NORDUMP_CAVE_BYTES),
             ("serialhello_nordump_v1", SERIAL2_CAVE_VA,
              NORDUMP_SERIAL2_CAVE_BYTES + b"\x00" + NORDUMP_V1_CAVE_BYTES),
             ("serialhello_nordump_v2", SERIAL2_CAVE_VA,
@@ -4926,7 +5137,20 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
              NORDUMP_SERIAL2_CAVE_BYTES + b"\x00" + NORDUMP_V5_CAVE_BYTES),
             ("nordump_v6", NORDUMP_CAVE_VA, NORDUMP_V6_CAVE_BYTES),
             ("serialhello_nordump_v6", SERIAL2_CAVE_VA,
-             NORDUMP_SERIAL2_CAVE_BYTES + b"\x00" + NORDUMP_V6_CAVE_BYTES)):
+             NORDUMP_SERIAL2_CAVE_BYTES + b"\x00" + NORDUMP_V6_CAVE_BYTES),
+            ("nordump_v7", NORDUMP_CAVE_VA, NORDUMP_V7_CAVE_BYTES),
+            ("serialhello_nordump_v7", SERIAL2_CAVE_VA,
+             NORDUMP_SERIAL2_CAVE_BYTES + b"\x00" + NORDUMP_V7_CAVE_BYTES),
+            ("nordump_v8", NORDUMP_CAVE_VA, NORDUMP_V8_CAVE_BYTES),
+            ("serialhello_nordump_v8", SERIAL2_CAVE_VA,
+             NORDUMP_SERIAL2_CAVE_BYTES + b"\x00" + NORDUMP_V8_CAVE_BYTES),
+            ("nordump_v9", NORDUMP_CAVE_VA, NORDUMP_V9_CAVE_BYTES),
+            ("serialhello_nordump_v9", SERIAL2_CAVE_VA,
+             NORDUMP_SERIAL2_CAVE_BYTES + b"\x00" + NORDUMP_V9_CAVE_BYTES),
+            ("nordump_v10", NORDUMP_CAVE_VA, NORDUMP_V10_CAVE_BYTES),
+            ("serialhello_nordump_v10", SERIAL2_CAVE_VA,
+             NORDUMP_SERIAL2_CAVE_BYTES + b"\x00" + NORDUMP_V10_CAVE_BYTES),
+            ("nordump_v10c", NORDUMP_CAVE_VA, NORDUMP_V10C_CAVE_BYTES)):
         for _shn, _shq in patches.items():
             if _shn == "nordumpcave" or _shq.get("kind") == "multi":
                 continue
@@ -5793,24 +6017,7 @@ def main():
         "--nor-dump",
         dest="nor_dump",
         action="store_true",
-        help="RES_NOR DUMP (ch. 44 v7 probe, UNTESTED): full external-NOR dump "
-        "(res_nor, flash 0x100000..0x300000 = 2 MiB) over "
-        "/dev/ttyACM0 on a MAIN-PTT press: b\"NORDUMP 100000 200000\\n\" + "
-        "8192 x 256 B raw. SELF-DIAGNOSING: preflight [0x66C8] spi-handle "
-        "!= 0, then b\"ERR\\n\" on any read fail (v2 field: header only, "
-        "zero payload bytes via a silent bail, findings/44 SS44.9-SS44.10; "
-        "footer dropped to pay for the ERR marker). EVERY press runs a "
-        "full dump (press again to retry; v1's RAM guard byte "
-        "field-FAILED). REQUIRES "
-        "--serial-hello (chains onto its serial_ptt tail; the 'Hello\\n' "
-        "prints first). Fire path = the plain-PTT-action press: build with "
-        "--PTT=PTT from a stock base (findings/44 SS44.4a) so the main PTT "
-        "triggers it. Reads via the image's own _norflash_read 0x01E4C386 "
-        "(cache=0, mutex-internal; arg form hardware-static CONFIRMED "
-        "v3 pass); 154 B cave @0x01EA779E. Closed USB "
-        "port = "
-        "harmless instant no-op. Capture + verify: "
-        "work/ch44_nor_capture.sh.",
+        help="RES_NOR DUMP (ch. 44 v11 TASK EMITTER, UNTESTED): full external-NOR dump (res_nor, flash 0x100000..0x300000 = 2 MiB) over /dev/ttyACM0. Press-side stub (serial2 slot @0x01EA7722, tailvfo 0x01E75E50 redirect) arms cursor 0x1C080 + flag 0x1C084 + opens the NOR + TXes a Hello marker and RETURNS; the CDC polling-task emitter @0x01EA779E (rx2hook 0x01E717D4) streams 16 x 64 B per invocation with task-loop yields between = the EP drain runs (fixes the v10c LATCHED per-press drop, findings/44 SS44.21). REQUIRES --serial-hello (supplies serialhook 0x01E794A2; the stub REPLACES the serial2 cave - BT-PTT/BT-PTT2 presses become passthrough, variant strings dropped). Fire path = the plain-PTT-action press: build with --PTT=PTT from a stock base (findings/44 SS44.4a). The emitter hook only runs while b[0xB2DC]==1 -> capture needs a PUMP (writer sends 1 B every few ms). Closed USB port = harmless instant no-op. Capture + verify: work/ch44_nor_capture.sh.",
     )
 
     ap.add_argument(
@@ -6137,15 +6344,16 @@ def main():
         )
     if args.nor_dump and not args.serial_hello:
         raise SystemExit(
-            "--nor-dump chains onto the --serial-hello cave's serial_ptt "
-            "tail; pass --serial-hello too."
+            "--nor-dump v11 reuses the --serial-hello hooks (serialhook "
+            "0x01E794A2, tailvfo 0x01E75E50) and the serial2 cave slot; "
+            "pass --serial-hello too."
         )
     if args.nor_dump and (args.redial_appswap or args.redial_bind
                           or args.redial_current or args.redial_bind2
                           or args.incoming_redial or args.incoming_mode3
                           or args.incoming_hfp):
         raise SystemExit(
-            "--nor-dump's cave (0x01EA779E..0x01EA7846) overlaps the "
+            "--nor-dump's caves (0x01EA7722..0x01EA7849) overlap the "
             "R5-R8 redial/appswap cave windows; they cannot be combined."
         )
     if args.bind_c and (args.incoming_redial or args.incoming_mode3
@@ -6337,7 +6545,7 @@ def main():
     if args.serial_hello:
         wanted += ["serialcave", "serialtail", "serialhook"]
     if args.nor_dump:
-        wanted += ["nordumpcave"]
+        wanted += ["nordumpcave", "rx2hook"]
     if args.serial_console:
         wanted += ["concave", "rxhook", "rx2hook", "jkhook"]
     if args.bind_c:
