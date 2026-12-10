@@ -454,7 +454,347 @@ entire internal 1 MiB is CRC-proven free of any tone data).
   its content was simply never addressable from the bootloader. The "128 Mb external
   storage" vendor claim (findings/18) is now explained: the app addresses `[0x100000,
   0x300000)` through the class-1 flash device.
-* **To get the bytes** (future work, UNTESTED): the class-1 device is reachable only from the
+* **To get the bytes** ~~(future work, UNTESTED)~~ **DONE 2026-12-09 via ch. 44 `--nor-dump` v11
+  — see §40.13**: the class-1 device is reachable only from the
   app. Candidates: an MSC/`udisk` or AT/RCSP-side file dump of `storage/res_nor/C/tone/*`, or
   a code-cave that calls `FUN_01e26116`/`FUN_01e4c386` and ships bytes out over SPP. The
   uboot HID/MSC path cannot read it (masked to 1 MiB).
+
+## §40.13 res_nor CONTENTS DECODED — the first full dump (2026-12-09)
+
+The ch. 44 `--nor-dump` v11 task emitter (FIELD PASS §44.23) captured the whole
+res_nor window; the payload decoded as a **`nor_sdfile`/JLFS volume** (the ch. 40 SDK
+DWARF struct, 32 B entries — NOT the 16 B-entry resource chain of §40.1):
+
+```c
+struct sdfile_file_head {  /* 32 B */
+  u16 head_crc; u16 data_crc;
+  u32 addr;   /* offset within the volume */
+  u32 len;
+  u8  attr;   /* 0x02 = file, volume header = 0x83 */
+  u8  res;
+  u16 index;
+  char name[16];
+};
+```
+
+### Volume layout (name "tone")
+* **vol+0x00** volume header: `vol_size = 0x2B0BF0` = **2,821,104 B (2.82 MiB)**,
+  `dir_start = 0x20`.
+* **vol+0x20..0x9FF** directory: **79 entries** = `index.idx` + **78 tone files**.
+* **vol+0xA00..0x2B0BEA** file data, contiguous, no gaps.
+* ★★ **TRUNCATION**: 2.82 MiB volume > the 2 MiB dump window `[0x100000, 0x300000)`.
+  **58 files FULL** + `thirteen.wav` partial (15,680/38,122 B in window) +
+  **20 files entirely OUT** (`fourteen`..`twenty`, `thirty`..`ninety`, `hundred`,
+  `en_and`, `cn_10`, `cn_bai`, `cn_call_rem`, `call_rem` = 701,384 B beyond
+  `0x300000`; last entry ends vol+0x2B0BEA). The device-table region `+0x10/+0x14`
+  (`0x100000`/`0x300000`, §40.12.4) is **not a hard read bound** — `_norflash_read`
+  is base+off unchecked and the chip is 16 MiB ⇒ full coverage = window
+  `[0x100000, 0x3C0000)` = 0x2C0000 B (v11.2 proposal, ch. 44 §44.23 addendum).
+
+### index.idx — the TIDX tone table (1114 B @vol+0xA00)
+Magic `TIDX`, ver `0x12D1`, count = **78**. Records: `[u16 ?| 0x0C | u8 seq | UTF-8
+label | 0x00]` (u16 purpose unknown). The 78 labels = the **complete bilingual prompt
+table**: 英文0-9 · 中文0-9 · welcome/欢迎使用 · lock/键盘锁定 · unlock/键盘开锁 ·
+save_mode/省电模式 · low_voltage/电量不足 · channel_mode/信道模式 ·
+frequency_mode/频率模式 · confirm/确定 · cancel/取消 · on/开启 · off/关闭 ·
+menu/菜单设置 · 提示音滴 · Bluetooth connected/蓝牙已连接 · Bluetooth
+disconnected/蓝牙已断开 · FM mode/FM模式-中文 · bt_mode/蓝牙模式-中文 ·
+PTT发射超时 · 英文10-20 · 英文30-90 · 英文百 · 英文and · 中文10 · 中文百 ·
+中文-来电提示 · 英文-来电提示 — matches the ch. 42 per-event slot scheme.
+
+### File inventory (79 files; full table + per-file WAV info: `work/ch40_resnor/MANIFEST.txt`)
+* **71 × WAV** — RIFF/WAVE, `af=1` **PCM, 2 ch, 16-bit**; English tones **11025 Hz**,
+  cn digits + `tx_timeout` **22050 Hz**; durations 0.39–1.54 s. Names: digits
+  (`zero`..`twelve` EN, `cn_0`..`cn_9`), `welcome`, `lock`, `unlock`, `save_mode`,
+  `channel_m`, `frequency_m`, `confirm`, `cancel`, `off`, `menu`, `bt_conn`,
+  `bt_dconn`, `fm_mode`, `bt_mode`, `tx_timeout` + `cn_` variants.
+* **4 × wtg** (JieLi tone format, 10-B record framing, ch. 40 SDK; magic
+  `78 4a f5 06 00 6f dd 00`): `low_voltage.wtg` 990 B, `cn_low_volt.wtg` 930 B,
+  `on.wtg` 380 B, `cn_on.wtg` 700 B.
+* **1 × SBC**: `d_sound.sbc` 16,068 B — sync `0x9C`, ~1004 valid frames (key/dial sound).
+* Open (non-blocking): `data_crc` ≠ crc32(data)&0xFFFF — CRC variant unidentified;
+  `head_crc`/`data_crc` semantics unproven.
+
+### Method + artifacts
+Extraction was ad-hoc python over the v11 capture payload (copy:
+`/tmp/opencode/resnor.bin`); **`tools/jl_jlfs.py` does NOT parse this volume** (it
+walks the 16 B-entry resource chain, a different format). Artifacts:
+`work/ch40_resnor/` = 59 extracted files + `MANIFEST.txt` (179 lines: volume header,
+full 79-entry directory table with addr/len/state/type/WAV info, 78 TIDX labels,
+truncation list, totals). Payload determinism: two captures, byte-identical
+(sha256 `028bb1ed…`, ch. 44 §44.23).
+
+### §40.13 addendum — the volumes-beyond-tone question (2026-12-10)
+
+The 2 MiB window cut the "tone" volume at `0x300000` with 20 files (701,384 B)
+beyond it. **v11.2 (ch. 44 §44.24, BUILT + STAGED 2026-12-10, field UNTESTED)
+dumps the ENTIRE external NOR `[0x000000, 0x1000000)` = 16 MiB** — driver
+`_norflash_read` is gate-free and the chip is 16 MiB, so the full-chip capture
+settles definitively whether ANY other JLFS volume / partition structure / factory
+data exists on the chip (and whether the `[0x0, 0x100000)` prefix is erased or
+holds data). After a FULL capture: scan the payload for JLFS volume headers beyond
+the known `0x100000` one + cross-check `0x100000` against the v11 first16
+`89 46 50 6a 20 00 00 00 f0 0b 2b 00 83 ff 00 00`. The internal-flash artifacts
+(`cfg_tool.bin`, `config.dat`, `eq_cfg_hw.bin`, `md5.bin`, ch. 40 §40.0) are
+**app-image offsets, not external-NOR data** — they are not expected in this dump.
+**RESULT 2026-12-10: the v11.2 capture is COMPLETE (FULL 16 MiB, FIELD PASS) and the
+scan above is done — the full external-NOR map and the answer (YES, two tone banks +
+config/state regions + one unidentified blob) are in §40.14.**
+
+## §40.14 THE COMPLETE EXTERNAL-NOR MAP — full 16 MiB capture (2026-12-10)
+
+**Source:** `work/ch44_nor_cap11_2.bin` — the ch. 44 `--nor-dump` **v11.2 full-chip
+capture (FIELD PASS, §44.24)**: 16,777,239 B = 23 B header `NORDUMP 000000 1000000\n`
++ **exactly 0x1000000 (16 MiB) payload**. Whole-file sha256
+`b0ab0bbe9b52a07b3136a9af5ccf8c8bbce691cd9095d43c3e25a3e8f31ec7de`. This is the first
+and only COMPLETE dump of the external NOR, and it settles the volumes-beyond-tone
+question (§40.13 addendum) definitively.
+
+**HEADLINE ANSWER — "are there more volumes?": YES.** The external NOR is NOT one tone
+volume. It holds **TWO filesystem volumes** — a **FAT12 MP3 tone bank at offset 0** and
+the **JLFS WAV/wtg/SBC "tone" volume at 0x100000** — plus **one unidentified 3.1 MiB
+vendor asset blob** and **three loose config/state regions** (a BT device-name cache,
+channel/frequency memory, and DTMF/CTCSS tone tables). The remaining ~12.5 MiB is
+erased (all `0xFF`). Nothing else is present; no other JLFS/FAT volume headers exist
+anywhere in the 16 MiB.
+
+### §40.14.0 Partition / volume map — there is NO MBR
+
+The external NOR has **no MBR and no partition table** — offset `0x0` is a FAT boot
+sector directly. Complete region map (non-`0xFF` spans, 4 KiB granularity):
+
+| NOR range | size | content |
+|---|---|---|
+| `[0x000000, 0x00100000)` | 1.00 MiB | **REGION 1 — FAT12 volume** (`fat_nor`): 16 MP3 tone files |
+| `[0x00100000, 0x003B1000)` | 2.69 MiB | **REGION 2 — JLFS "tone" volume** (`res_nor`): 79 files (§40.13) |
+| `[0x003B1000, 0x00400000)` | 316 KiB | erased |
+| `[0x00400000, 0x00717000)` | 3.16 MiB | **REGION 3 — unidentified vendor asset blob** (magic `0xAABBCCDD`, 8 indexed sections, entropy 7.77) |
+| `[0x00717000, 0x00800000)` | 954 KiB | erased |
+| `[0x00800000, 0x00803000)` | 12 KiB | **REGION 4 — BT device-name cache** (TID-PTT / Jabra names) |
+| `[0x00805000, 0x00806000)` + `[0x00808000, 0x00809000)` | 4 KiB ea. | sparse record remnants (`wndkp` / `gw.ad`) |
+| `[0x00900000, 0x00902000)` | 8 KiB | **REGION 5 — channel / frequency memory** (`Channel1/2/3`, version strings, float freq values) |
+| `[0x00903000, 0x00904000)` + `[0x00905000, 0x00906000)` | 4 KiB ea. | **REGION 6 — DTMF / CTCSS tone config tables** (`NOCALL`/`WIDE1`/`WIDE2`, charset tables) |
+| `[0x00906000, 0x1000000)` | 7.00 MiB | erased |
+
+**Device-table correspondence (§40.12.4):** `fat_nor` declares region `[0x0, 0x100000)`
+and `res_nor` declares `[0x100000, 0x300000)` — both match the observed volumes exactly.
+This confirms **`fat_nor` and `res_nor` are two partitions on this single external NOR
+chip** (the region descriptor is a chip offset). *(This supersedes §40.12.4's "internal
+1 MiB" annotation for `fat_nor`: the dump proves `fat_nor`'s `[0, 0x100000)` region is a
+FAT12 volume on the EXTERNAL NOR, not the internal flash.)* The `0x400000` blob and the
+`0x800000` / `0x900000` config regions lie **beyond both declared volumes** — vendor
+factory / calibration / runtime-state space the mount table does not name.
+
+### §40.14.1 REGION 1 — FAT12 volume @ `0x000000` (`fat_nor`, 1 MiB)
+
+A complete FAT12 filesystem (volume label `NO NAME`, serial `0x00000000`).
+**BPB:** bytes/sector 512, sectors/cluster 1, reserved sectors 1, FATs 1, root entries
+512, total sectors 2048 (= 1.00 MiB), media `0xF8`, FAT length 7 sectors. OEM
+`MSDOS5.0`, version `FAT `, boot signature `0x55AA` @ `0x1FE`. **Layout:** FAT @ `0x200`,
+root directory @ `0x1000` (32 sectors = 512 entries), data @ `0x5000`; clusters 2..2009
+(2008 data clusters). The 4 top-level directories use short names only (no LFN); the MP3
+files carry LFN entries.
+
+**Root directory = 4 subdirectories `1`, `2`, `3`, `4`** (root order 4,3,2,1). **16 MP3
+files, 169,066 B total.** Every file decodes as **MPEG2 Layer III, 32 kbps, 16000 Hz,
+144-byte frames** — vendor tone masters. 15 of 16 carry an ID3v2.3 tag (6328 B;
+`bt_dconn` 7274 B) with embedded **Adobe XMP** (Adobe Audition CC 2017.0 / Windows,
+created 2019-11-18/20, `dc:format="audio/mpeg"`, 16 kHz); `bt.mp3` is untagged.
+
+Full listing (path | cluster | size | first-extent NOR offset | duration | comment):
+
+| path | clus | size | NOR offset | dur | comment |
+|---|---|---|---|---|---|
+| `/4/bt_dconn.mp3` | 3 | 14890 | `0x005200` | 1.87s | ID3 7274 B + XMP — Bluetooth-DISCONNECT tone master |
+| `/4/con_fail.mp3` | 33 | 11064 | `0x008E00` | 1.15s | ID3 + XMP — connect-FAIL tone |
+| `/4/con_ok.mp3` | 55 | 11352 | `0x00BA00` | 1.22s | ID3 + XMP — connect-OK tone |
+| `/4/fm.mp3` | 78 | 11064 | `0x00E800` | 1.15s | ID3 + XMP — FM tone |
+| `/3/8.mp3` | 101 | 9912 | `0x011600` | 0.86s | ID3 + XMP — digit 8 |
+| `/3/9.mp3` | 121 | 9912 | `0x013E00` | 0.86s | ID3 + XMP — digit 9 |
+| `/3/bt.mp3` | 141 | 5472 | `0x016600` | 1.37s | **no ID3** — raw MPEG, Bluetooth tone |
+| `/3/bt_conn.mp3` | 152 | 13656 | `0x017C00` | 1.80s | ID3 + XMP — Bluetooth-CONNECT tone master |
+| `/2/4.mp3` | 180 | 10056 | `0x01B400` | 0.90s | ID3 + XMP — digit 4 |
+| `/2/5.mp3` | 200 | 10488 | `0x01DC00` | 1.01s | ID3 + XMP — digit 5 |
+| `/2/6.mp3` | 221 | 10200 | `0x020600` | 0.94s | ID3 + XMP — digit 6 |
+| `/2/7.mp3` | 241 | 10344 | `0x022E00` | 0.97s | ID3 + XMP — digit 7 |
+| `/1/0.mp3` | 263 | 10344 | `0x025A00` | 0.97s | ID3 + XMP — digit 0 |
+| `/1/1.mp3` | 284 | 9912 | `0x028400` | 0.86s | ID3 + XMP — digit 1 |
+| `/1/2.mp3` | 304 | 10488 | `0x02AC00` | 1.01s | ID3 + XMP — digit 2 |
+| `/1/3.mp3` | 325 | 9912 | `0x02D600` | 0.86s | ID3 + XMP — digit 3 |
+
+**Interpretation.** This is a **second, MP3-format tone bank** (digits 0-9 +
+`bt`/`bt_conn`/`bt_dconn`/`con_ok`/`con_fail`/`fm`). It overlaps the JLFS bank's name
+space but is MP3 (not WAV/wtg) and **adds `con_ok`/`con_fail`, which the JLFS bank does
+not have**. The app's tone runner (§40.12.2) opens `storage/res_nor/C/tone/<name>.*` —
+i.e. it plays the **JLFS/res_nor** bank, so this FAT12/`fat_nor` bank is **not referenced
+by the tone table**; it is a vendor master / asset store (the Adobe-Audition-2019 XMP
+stamps mark it as the original tone-master source) or serves a different playback path.
+
+### §40.14.2 REGION 2 — JLFS "tone" volume @ `0x00100000` (`res_nor`)
+
+The §40.13 volume, now **fully covered** (the 2 MiB v11 window had cut it at `0x300000`).
+Volume header @ `0x100000`: `head_crc 0x4689`, `data_crc 0x6A50`, `addr(dir_start) 0x20`,
+`vol_size 0x2B0BF0` (2,821,104 B), `attr 0x83`, name `tone`. First 16 bytes
+`89 46 50 6a 20 00 00 00 f0 0b 2b 00 83 ff 00 00` = **v11 cross-check MATCH**. Directory
+= **exactly 79 entries** (`sdfile_file_head`, 32 B, attr `0x02`) @ `vol+0x20..0x9FF`;
+entry 79 @ `vol+0xA00` is the `index.idx` TIDX data (termination). `call_rem.wav` is the
+only entry with a non-zero `index` field (idx = 1). Last file `call_rem.wav` ends at
+`vol+0x2B0BEA` = the declared volume end. **All 20 files that were beyond the old
+`0x300000` window are now present** (`forty`..`hundred`, `en_and`, `cn_10`, `cn_bai`,
+`cn_call_rem`, `call_rem`).
+
+Content mix: **71 WAV** (RIFF/WAVE, PCM 2 ch / 16-bit; English prompts + digits at
+**11025 Hz**, cn digits + `tx_timeout` + `cn_10` + `cn_bai` at **22050 Hz**), **4 wtg**
+(JieLi tone: `low_voltage` 990 B, `cn_low_volt` 930 B, `on` 380 B, `cn_on` 700 B),
+**1 SBC** (`d_sound.sbc` 16,068 B), **1 TIDX** (`index.idx` 1114 B, the 78-label
+bilingual prompt table). Full 79-entry table (data offset is vol-relative; NOR offset =
+`0x100000` + data offset):
+
+| file | data addr (vol) | NOR offset | len | idx | content |
+|---|---|---|---|---|---|
+| `index.idx` | `0x000A00` | `0x0100A00` | 1114 | 0 | TIDX tone-label table (78 bilingual labels) |
+| `zero.wav` | `0x000E60` | `0x0100E60` | 30058 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.68s |
+| `one.wav` | `0x0083D0` | `0x01083D0` | 23146 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.52s |
+| `two.wav` | `0x00DE40` | `0x010DE40` | 21994 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.50s |
+| `three.wav` | `0x013430` | `0x0113430` | 25450 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.58s |
+| `four.wav` | `0x0197A0` | `0x01197A0` | 23146 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.52s |
+| `five.wav` | `0x01F210` | `0x011F210` | 21994 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.50s |
+| `six.wav` | `0x024800` | `0x0124800` | 27754 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.63s |
+| `seven.wav` | `0x02B470` | `0x012B470` | 27754 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.63s |
+| `eight.wav` | `0x0320E0` | `0x01320E0` | 20842 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.47s |
+| `nine.wav` | `0x037250` | `0x0137250` | 23146 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.52s |
+| `cn_0.wav` | `0x03CCC0` | `0x013CCC0` | 41578 | 0 | WAV PCM 2ch/16-bit 22050Hz 0.47s |
+| `cn_1.wav` | `0x046F30` | `0x0146F30` | 36970 | 0 | WAV PCM 2ch/16-bit 22050Hz 0.42s |
+| `cn_2.wav` | `0x04FFA0` | `0x014FFA0` | 41578 | 0 | WAV PCM 2ch/16-bit 22050Hz 0.47s |
+| `cn_3.wav` | `0x05A210` | `0x015A210` | 43882 | 0 | WAV PCM 2ch/16-bit 22050Hz 0.50s |
+| `cn_4.wav` | `0x064D80` | `0x0164D80` | 43882 | 0 | WAV PCM 2ch/16-bit 22050Hz 0.50s |
+| `cn_5.wav` | `0x06F8F0` | `0x016F8F0` | 41578 | 0 | WAV PCM 2ch/16-bit 22050Hz 0.47s |
+| `cn_6.wav` | `0x079B60` | `0x0179B60` | 41578 | 0 | WAV PCM 2ch/16-bit 22050Hz 0.47s |
+| `cn_7.wav` | `0x083DD0` | `0x0183DD0` | 43882 | 0 | WAV PCM 2ch/16-bit 22050Hz 0.50s |
+| `cn_8.wav` | `0x08E940` | `0x018E940` | 36970 | 0 | WAV PCM 2ch/16-bit 22050Hz 0.42s |
+| `cn_9.wav` | `0x0979B0` | `0x01979B0` | 41578 | 0 | WAV PCM 2ch/16-bit 22050Hz 0.47s |
+| `welcome.wav` | `0x0A1C20` | `0x01A1C20` | 68074 | 0 | WAV PCM 2ch/16-bit 11025Hz 1.54s |
+| `cn_welcome.wav` | `0x0B2610` | `0x01B2610` | 68074 | 0 | WAV PCM 2ch/16-bit 11025Hz 1.54s |
+| `lock.wav` | `0x0C3000` | `0x01C3000` | 21994 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.50s |
+| `cn_lock.wav` | `0x0C85F0` | `0x01C85F0` | 47338 | 0 | WAV PCM 2ch/16-bit 11025Hz 1.07s |
+| `unlock.wav` | `0x0D3EE0` | `0x01D3EE0` | 31210 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.71s |
+| `cn_unlock.wav` | `0x0DB8D0` | `0x01DB8D0` | 49642 | 0 | WAV PCM 2ch/16-bit 11025Hz 1.12s |
+| `save_mode.wav` | `0x0E7AC0` | `0x01E7AC0` | 41578 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.94s |
+| `cn_save_mod.wav` | `0x0F1D30` | `0x01F1D30` | 49642 | 0 | WAV PCM 2ch/16-bit 11025Hz 1.12s |
+| `low_voltage.wtg` | `0x0FDF20` | `0x01FDF20` | 990 | 0 | wtg (JieLi tone, 10-B record framing) |
+| `cn_low_volt.wtg` | `0x0FE300` | `0x01FE300` | 930 | 0 | wtg (JieLi tone, 10-B record framing) |
+| `channel_m.wav` | `0x0FE6B0` | `0x01FE6B0` | 41578 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.94s |
+| `cn_chann_m.wav` | `0x108920` | `0x0208920` | 45034 | 0 | WAV PCM 2ch/16-bit 11025Hz 1.02s |
+| `frequency_m.wav` | `0x113910` | `0x0213910` | 49642 | 0 | WAV PCM 2ch/16-bit 11025Hz 1.12s |
+| `cn_freq_m.wav` | `0x11FB00` | `0x021FB00` | 47338 | 0 | WAV PCM 2ch/16-bit 11025Hz 1.07s |
+| `confirm.wav` | `0x12B3F0` | `0x022B3F0` | 31210 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.71s |
+| `cn_confirm.wav` | `0x132DE0` | `0x0232DE0` | 31210 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.71s |
+| `cancel.wav` | `0x13A7D0` | `0x023A7D0` | 30058 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.68s |
+| `cn_cancel.wav` | `0x141D40` | `0x0241D40` | 31210 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.71s |
+| `on.wtg` | `0x149730` | `0x0249730` | 380 | 0 | wtg (JieLi tone, 10-B record framing) |
+| `cn_on.wtg` | `0x1498B0` | `0x02498B0` | 700 | 0 | wtg (JieLi tone, 10-B record framing) |
+| `off.wav` | `0x149B70` | `0x0249B70` | 17386 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.39s |
+| `cn_off.wav` | `0x14DF60` | `0x024DF60` | 27754 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.63s |
+| `menu.wav` | `0x154BD0` | `0x0254BD0` | 27754 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.63s |
+| `cn_menu.wav` | `0x15B840` | `0x025B840` | 49642 | 0 | WAV PCM 2ch/16-bit 11025Hz 1.12s |
+| `d_sound.sbc` | `0x167A30` | `0x0267A30` | 16068 | 0 | SBC audio (key/dial sound) |
+| `bt_conn.wav` | `0x16B900` | `0x026B900` | 55402 | 0 | WAV PCM 2ch/16-bit 11025Hz 1.26s |
+| `cn_bt_conn.wav` | `0x179170` | `0x0279170` | 54250 | 0 | WAV PCM 2ch/16-bit 11025Hz 1.23s |
+| `bt_dconn.wav` | `0x186560` | `0x0286560` | 61162 | 0 | WAV PCM 2ch/16-bit 11025Hz 1.39s |
+| `cn_bt_dconn.wav` | `0x195450` | `0x0295450` | 54250 | 0 | WAV PCM 2ch/16-bit 11025Hz 1.23s |
+| `fm_mode.wav` | `0x1A2840` | `0x02A2840` | 45034 | 0 | WAV PCM 2ch/16-bit 11025Hz 1.02s |
+| `cn_fm_mode.wav` | `0x1AD830` | `0x02AD830` | 49642 | 0 | WAV PCM 2ch/16-bit 11025Hz 1.12s |
+| `bt_mode.wav` | `0x1B9A20` | `0x02B9A20` | 49642 | 0 | WAV PCM 2ch/16-bit 11025Hz 1.12s |
+| `cn_bt_mode.wav` | `0x1C5C10` | `0x02C5C10` | 45034 | 0 | WAV PCM 2ch/16-bit 11025Hz 1.02s |
+| `tx_timeout.wav` | `0x1D0C00` | `0x02D0C00` | 99178 | 0 | WAV PCM 2ch/16-bit 22050Hz 1.12s |
+| `ten.wav` | `0x1E8F70` | `0x02E8F70` | 23146 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.52s |
+| `eleven.wav` | `0x1EE9E0` | `0x02EE9E0` | 30058 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.68s |
+| `twelve.wav` | `0x1F5F50` | `0x02F5F50` | 25450 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.58s |
+| `thirteen.wav` | `0x1FC2C0` | `0x02FC2C0` | 38122 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.86s |
+| `fourteen.wav` | `0x2057B0` | `0x03057B0` | 32362 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.73s |
+| `fifteen.wav` | `0x20D620` | `0x030D620` | 32362 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.73s |
+| `sixteen.wav` | `0x215490` | `0x0315490` | 36970 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.84s |
+| `seventeen.wav` | `0x21E500` | `0x031E500` | 40426 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.92s |
+| `eighteen.wav` | `0x2282F0` | `0x03282F0` | 31210 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.71s |
+| `nineteen.wav` | `0x22FCE0` | `0x032FCE0` | 38122 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.86s |
+| `twenty.wav` | `0x2391D0` | `0x03391D0` | 30058 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.68s |
+| `thirty.wav` | `0x240740` | `0x0340740` | 27754 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.63s |
+| `forty.wav` | `0x2473B0` | `0x03473B0` | 27754 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.63s |
+| `fifty.wav` | `0x24E020` | `0x034E020` | 30058 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.68s |
+| `sixty.wav` | `0x255590` | `0x0355590` | 36970 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.84s |
+| `seventy.wav` | `0x25E600` | `0x035E600` | 32362 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.73s |
+| `eighty.wav` | `0x266470` | `0x0366470` | 23146 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.52s |
+| `ninety.wav` | `0x26BEE0` | `0x036BEE0` | 30058 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.68s |
+| `hundred.wav` | `0x273450` | `0x0373450` | 30058 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.68s |
+| `en_and.wav` | `0x27A9C0` | `0x037A9C0` | 20842 | 0 | WAV PCM 2ch/16-bit 11025Hz 0.47s |
+| `cn_10.wav` | `0x27FB30` | `0x037FB30` | 46186 | 0 | WAV PCM 2ch/16-bit 22050Hz 0.52s |
+| `cn_bai.wav` | `0x28AFA0` | `0x038AFA0` | 41578 | 0 | WAV PCM 2ch/16-bit 22050Hz 0.47s |
+| `cn_call_rem.wav` | `0x295210` | `0x0395210` | 54250 | 0 | WAV PCM 2ch/16-bit 11025Hz 1.23s |
+| `call_rem.wav` | `0x2A2600` | `0x03A2600` | 58858 | 1 | WAV PCM 2ch/16-bit 11025Hz 1.33s |
+
+### §40.14.3 REGIONS 3-6 — loose vendor / config / state data (not filesystems)
+
+None of these carry a JLFS or FAT header; they are raw vendor data regions beyond the
+two declared volumes.
+
+**REGION 3 — unidentified vendor asset blob `[0x400000, 0x717000)` (3.16 MiB).**
+Magic `dd cc bb aa` (= LE `0xAABBCCDD`) @ `0x400000`, followed by a **u32 index table**
+of 8 valid section offsets + 7 zero terminators: `0x100, 0x2A908, 0x2AA08, 0x8C460,
+0xB6E68, 0xBB080, 0x171EE8, 0x1A4D20` (all < blob size = valid intra-blob section
+offsets). Section heads: `+0x100` = u16 pairs (`a4 00 e8 a1 a7 00 ec a1 ...`),
+`+0x2AA08` = small values, `+0x2A908` onward high-entropy. Whole-region entropy **7.768**
+(compressed / encrypted). Trailing strings are random garbage. **UNIDENTIFIED** — a
+vendor asset / resource container with 8 indexed sections. Exactly **one** reference to
+the `dd cc bb aa` magic exists in the app plaintext (`work/app_dec.bin` file `0x6cd54`
+= VA `0x01E6CD54`, inside a code/data table — possibly a loader/validator; not traced).
+
+**REGION 4 — BT device-name cache `[0x800000, 0x803000)` (12 KiB).** Starts with
+`HW101`, then a **bonded-device name/record region**: strings `TIDE3`,
+**`Jabra Evolve 654s`**, **`TID-PTT0cd28a-BO`**, **`TID-PTT-PC`**, then many `wndkp`
+filler records. Entropy 0.082 (mostly sparse). This is an **external-NOR device-name
+cache** — note it holds BOTH the Jabra headset AND the TID-PTT button names (the
+two-device set), distinct from the internal-flash VM pairing bank (§40.11.3). The two
+4 KiB islands at `0x805000` / `0x808000` are sparse remnants of the same record scheme
+(`wndkp` / `gw.ad`).
+
+**REGION 5 — channel / frequency memory `[0x900000, 0x902000)` (8 KiB).** Strings
+`V0.01.02.0002`, `V2.01.02`, `V3.01.03B3` (firmware/version records) and
+`Channel1`, `Channel2`, `Channel3`, interleaved with repeating **float32 patterns**
+(`50 62 15 44`, `50 62 56 44` = frequency values). Entropy 0.734. = the radio's stored
+channel/frequency memory + version stamps.
+
+**REGION 6 — DTMF / CTCSS tone config tables `[0x903000, 0x904000)` +
+`[0x905000, 0x906000)` (4 KiB each).** Strings `NOCALL`, `WIDE1`, `WIDE2`, `12345`,
+plus **CTCSS/DTMF character-set tables** (the `^a`chejgliloorqtsv...` runs = XOR'd /
+offset tone-letter tables). = signalling-tone (CTCSS/DCS/DTMF) configuration tables.
+
+### §40.14.4 Gap check — what is NOT there
+
+Verified all-`0xFF` (erased): `[0x3B1000,0x400000)` (316 KiB), `[0x717000,0x800000)`
+(954 KiB), the `0x800000`-region inter-island gaps, and **`[0x906000,0x1000000)` =
+7 MiB**. So ~12.5 MiB of the 16 MiB chip is unused. **No other volume header, no hidden
+partition, no additional filesystem exists anywhere in the capture.**
+
+### §40.14.5 Method + artifacts
+
+Analysis tool: `work/ch40_noranalyze.py` (FAT12 BPB/cluster/dir walk + LFN decode +
+MP3 frame eval; JLFS vol-header/79-entry dir scan + content sniff; mystery-region span
+probe; gap check) → output `work/ch40_noranalysis.txt` (273 lines). MP3 deep-decode +
+blob index: `work/ch40_norprobe3.py`. JLFS 79-entry detail + per-file WAV info also in
+`work/ch40_resnor/MANIFEST.txt` (§40.13). Capture determinism: the v11.2 payload is the
+first full-chip capture; the `0x100000` volume header matches the v11 capture
+byte-for-byte.
+
+### §40.14.6 Answers to the standing questions
+
+* **"Are there more volumes than the tone JLFS volume?"** **YES — two.** FAT12 MP3 bank
+  @ `0x0` (`fat_nor`) + JLFS WAV/wtg/SBC tone bank @ `0x100000` (`res_nor`). Plus one
+  unidentified 3.1 MiB blob and three config/state regions.
+* **"Where are the other tones / what plays them?"** The app's tone runner plays the
+  **res_nor JLFS** bank (§40.12). The **fat_nor MP3** bank is a vendor master store not
+  referenced by the tone table.
+* **"Is the `[0, 0x100000)` prefix erased?"** **No** — it is the FAT12 `fat_nor` volume.
+* **Internal-flash artifacts** (`cfg_tool.bin`, `config.dat`, `eq_cfg_hw.bin`,
+  `md5.bin`) are **app-image offsets, not external-NOR data** — confirmed absent from
+  this dump (they live in the internal 1 MiB chip's JLFS resource chain, §40.2).

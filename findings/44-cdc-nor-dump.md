@@ -295,7 +295,7 @@ equal to `Dumps/dump_pre_ch30.bin`; stage `work/ch44_nordump3.sh` + card
 | 2026-12-07 | c7efe907… (v9) | **partial — payload 3/5 presses (v8: 2/6), ZERO crashes** | y | y | y | alive | §44.18: retry helps; state blocks healthy every press (fid 0x00852018/cap 0x01000000/handle 2, open_cnt +1/press); 300-try spin < 1 full-speed USB frame (1 ms) = drain window too short → **v10 cap 65535** |
 | 2026-12-07 | 319b21b2… (v10) | **FAIL — payload 2/4 presses (v9: 3/5, v8: 2/6) = ZERO improvement; cap theory DEAD** | y | y | y | alive | §44.19: TX primitive PRESERVES r4–r7 (retry loop structurally sound) + `usb_g_ep_write` decoded: success = returns len, **failure = 0 via a hardware busy/timeout path that is LATCHED for the press** — 65535 retries (~100 ms+) never recover ⇒ drops are state-latched, not spin-length. Next: (a) v10c delay probe (~2–5 ms busy-wait before the payload TX = latch-class discriminator), (b) v11 background/task streaming (true one-shot; console-task cave collides @`0x01EA7722`+293 vs `0x01EA779E`; TMRADD CREATE `0x01E248EC` field-UNVERIFIED), (c) stop at diagnostic closure |
 | 2026-12-08 | 984a4361… (v10c) | **FIELD FLAKY 2026-12-08 — delay ZERO effect: 2/4 delivered (v10: 2/4, v9: 3/5, v8: 2/6); timing/latch theory DEAD (pre-registered FLAKY branch)** | y | y | y | zero crashes; state healthy every press; payload byte-identical JLFS dir data when delivered | §44.21: routes = (i) v11 task-context emitter (only path to a true one-shot; uncertain) / (ii) STOP at diagnostic closure. Radio holds v10c. |
-| 2026-12-08 | 7d9c282d… (v11) | **BUILT + STAGED 2026-12-08, UNTESTED — TASK EMITTER (route (i)): press stub arms only (cursor/flag/open/22 B header) + CDC polling task streams 16×64 B per invocation behind NEW rx2hook `0x01E717D4`; pump-needed capture** | — | — | — | — | §44.22: design+build record; verdict ladder: FULL 2 MiB = drain-task CONFIRMED; PARTIAL = v11.2 pacing/retry; HEADER ONLY = new class → STOP |
+| 2026-12-08 | 7d9c282d… (v11) | **FIELD PASS 2026-12-09 — FULL 2 MiB over CDC in <20 s (1 header + exactly 0x200000 B + zero extra bytes, payload sha256 `028bb1ed…`); DRAIN-TASK class CONFIRMED — task-context emitter delivers 100 % where the press-context inline path latched-dropped (v8–v10c); on-disk capture file later truncated to 0 B by a script re-run — deep payload verification PENDING re-capture** | — | — | — | — | §44.22: design+build record; verdict ladder: FULL 2 MiB = drain-task CONFIRMED; PARTIAL = v11.2 pacing/retry; HEADER ONLY = new class → STOP; §44.23 FIELD-PASS record |
 ```
 
 ## §44.11 v3 field: root cause FOUND — the device is not open at press time
@@ -951,3 +951,137 @@ Radio holds v10c `984a4361…` (stable; zero crashes across all field runs v1–
 **Image + staging.** `work/ch44_nordump11.bin` sha256 `7d9c282de98caa2619481ed67555957c917a63f84c91ba4c2b5907644a467ef9` = stock `Dumps/dump_internal.bin` + recipe `--bt 4 --PTT=PTT --PTT2=BT-PTT2 --OD-PTT=PTT --conn-num=2 --no-kick --force-page-scan --force-role-keep --no-disconnect-13 --no-pairing-kick --serial-hello --nor-dump`; uboot asserted equal; diff vs v10c = **3 sectors `0x076000` (rx2hook, 4 B) + `0x07A000` (tailvfo, 1 B) + `0x0AC000` (cave run, 279 B) = 284 B**. Stage `work/ch44_nordump11.sh` (BASE = `work/ch44_nordump10c.bin` `984a4361…` = radio current; sector-diff assert 284 B; uboot double-assert; radio-state precheck + full-flash verify) + card `work/ch44_nordump11_c.sh` + **capture+pump `work/ch44_nor_capture11.sh`** (a persistent-fd writer sends 1 NUL byte every 3 ms — NUL ≠ the `0x5A` protocol magic; ONE open avoids per-byte serial-state toggling). Build history note: the first v11 build carried a `Hello\n` marker (sha `ce528782…`) — superseded by the 22 B header for capture framing (same string VA `0x01EA776A`; stub 78→94 B).
 
 **UNTESTED — hardware. Verdict ladder (field run → §44.23):** FULL (header + exactly 0x200000) = drain-task class CONFIRMED → v11 is the working dumper; PARTIAL/stall = v11.2 (N=4 chunks / per-chunk pacing / bounded retry); HEADER ONLY = 64 B TX latched even in hook context ⇒ NEW class ⇒ STOP at diagnostic closure. Radio holds v10c until flashed.
+
+## §44.23 v11 FIELD PASS 2026-12-09 — FULL 2 MiB; DRAIN-TASK class CONFIRMED
+
+User flashed v11 (`work/ch44_nordump11.sh`, BASE = v10c) and ran the pump capture:
+
+```
+bash work/ch44_nor_capture11.sh work/ch44_nor_cap11.bin 20
+capture ended: 2097174 bytes
+VERIFY: headers found = 1
+  dump 1: 2097152 payload bytes — FULL 2 MiB — TASK EMITTER WORKS
+  sha256=028bb1ed7ad6705df9790919348ddc9f8559c5c63d80e435c1d5d039d09070eb
+```
+
+= 22 B header `NORDUMP 100000 200000\n` + **exactly 0x200000 payload** + zero extra
+bytes, ONE header, in <20 s (pump 1 B/3 ms ⇒ ~2048 emitter invocations landed).
+
+**Verdict ladder FULL branch ⇒ DRAIN-TASK class CONFIRMED.** The v8–v10c latched
+drops were an EP-drain problem: in the CDC-polling-task context the SAME 64 B TX
+path (`0x01E5BEF2`) delivers 32768/32768 chunks with zero drops, while the press
+context latched at ~50 % regardless of retry count (v10: 65535) or delay (v10c:
+1.5–5 ms before every attempt). The 11-version arc is CLOSED:
+
+| v | verdict | one-liner |
+|---|---|---|
+| 1 | FAIL | one-shot guard tripped by cold-RAM garbage |
+| 2 | FAIL | guard fixed; first read non-zero → silent err bail |
+| 3 | FAIL | `ERR` fast ⇒ `[0x66C8]==0` device NOT OPEN at press |
+| 4 | FAIL | open wrap; `ERR` again (open-fail or read-fail, invisible) |
+| 5 | FAIL | `E`+0x02 ⇒ driver returns mutex_post result — `!=0` checks bailed ON SUCCESS |
+| 6 | FAIL | ignore-returns streamer: CRASH at press (256 B chunk = crash class) |
+| 7 | FAIL | 44 B = hdr + 16 B state then reboot — OPEN PROVEN OK (fid/cap/handle 2) |
+| 8 | PARTIAL | read PROVEN (JLFS 'tone'/'index.idx'); 64 B TX flaky 2/6 |
+| 9 | PARTIAL | capped retry 300: 3/5 |
+| 10 | FAIL | cap 65535: 2/4 ⇒ retry-immune; TX primitive decoded (latched) |
+| 10c | FLAKY | delay 1.5–5 ms: 2/4 ⇒ timing theory DEAD |
+| **11** | **FULL** | **task emitter: 2 MiB in <20 s, zero drops** |
+
+**Evidence note:** the on-disk capture file `work/ch44_nor_cap11.bin` was truncated
+to 0 B by a later script re-run (08:11) — the terminal output above + the verifier
+sha256 are the field record. Deep payload verification (first16 `8946506a…`,
+'tone'/'index.idx' strings, JLFS parse via `tools/jl_jlfs.py`) is PENDING one
+re-capture (single press, ~20 s).
+
+**Operational notes (field-proven):** re-press re-arms (cursor := `0x100000`) — a
+second press during a capture yields a second header; NO watchdog issue in task
+context (2 MiB streamed with per-invocation yields); no close (open_cnt leak +1 per
+press, harmless); mid-stream unplug only truncates the capture (radio side benign).
+
+Radio holds v11 `7d9c282d…` (stable daily driver: plain PTT dumps, all other BT
+behaviour = the S1/E7 feature set).
+
+### §44.23 addendum — re-capture + deep payload analysis + ★ TRUNCATION (2026-12-09)
+
+The first capture file was truncated to 0 B by a script re-run; the user re-captured
+(`work/ch44_nor_cap11.bin`, 2,097,174 B): payload **byte-identical, sha256
+`028bb1ed…`** = deterministic across runs. Deep verification PASSED (first16
+`8946506a…`, 'tone'/'index.idx' present, 95.5 % real data). The payload decoded as a
+`nor_sdfile`/JLFS volume "tone": **79 files, 2.82 MiB** — full analysis in
+[findings/40 §40.13](40-radio-jlfs-filesystem.md) + `work/ch40_resnor/MANIFEST.txt`.
+
+★ **TRUNCATION DISCOVERED**: volume `vol_size = 0x2B0BF0` (2.82 MiB) **exceeds the
+2 MiB dump window** — 58 files full + `thirteen.wav` partial + **20 files beyond
+`0x300000`** (701,384 B; `fourteen`..`twenty`, `thirty`..`ninety`, `hundred`,
+`en_and`, `cn_10`, `cn_bai`, `cn_call_rem`, `call_rem`). The device-table
+`0x100000`/`0x300000` region is not a read bound (chip = 16 MiB, read unchecked).
+
+**v11.2 PROPOSAL (UNTESTED, user picks)**: widen the window `[0x100000, 0x3C0000)` =
+0x2C0000 B = 45,056×64 B = 2816 invocations — changes: `v11emit.S` clamp `0x300000`
+→ `0x3C0000` (2 sites) + done_flag compare; stub header string → `NORDUMP 100000
+2C0000\n` (**same 22 B length** — no layout change); capture-script size check →
+0x2C0000. Also answers whether the 701 KB beyond `0x300000` is factory-written real
+data or 0xFF, and whether the app ever reads past its own descriptor region.
+
+## §44.24 v11.2 FULL-CHIP — BUILT + STAGED 2026-12-10 (user question: "are there more volumes?"; field UNTESTED)
+
+User directive: *"build 11.2 to be complete and answer my question or change to also
+dump that part. If [0x100000,0x300000) = one JLFS volume named tone — are there more
+volumes? and where are those dump those aswel so we can investigate!"*
+
+**Scope = the ENTIRE external NOR `[0x000000, 0x1000000)` = 16 MiB** — wider than the
+§44.23 addendum proposal (`[0x100000, 0x3C0000)`). Rationale: `_norflash_read`
+@`0x01E4C386` is **gate-free** (no base add, no bound check; chip = 16 MiB Puya
+fid `0x00852018` cap `0x01000000`, §44.16), so a full-chip sweep settles "more
+volumes?" **definitively** — any partition table, other JLFS volumes, or factory
+data anywhere on the chip shows up; the `[0x0, 0x100000)` prefix also answers whether
+the first MiB is erased or holds data.
+
+### Changes vs v11 (all verified byte-exact)
+- **Emitter** (`work/ch44/v112emit.S` → `v112emit.bin`, 170 B @`0x01EA779E`): the two
+  end-clamp immediates `0x300000` → `0x1000000` (encode `60 e0 80 57` — **same 4 B
+  form** ⇒ emitter stays 170 B, every branch offset identical to v11).
+- **Stub** (`work/ch44/v112stub.S` → `v112stub.bin`, 93 B @`0x01EA7722`, slot 123,
+  30 B spare): arm cursor `0x1C080` := **0** (was `0x100000`); TX len 22 → **23**;
+  header string `NORDUMP 000000 1000000\n` at stub offset 0x46 = **VA `0x01EA7768`**.
+- **Hook geometry UNCHANGED**: entry_b @`0x01EA772E`; serialhook/tailvfo/rx2hook
+  bytes identical to v11 ⇒ expected image diff vs v11 = sector `0x0AC000` ONLY
+  (CONFIRMED by sector-diff below).
+- N = 16 chunks/invocation unchanged; 16 MiB = 262,144 chunks = **16,384 invocations
+  ≈ 160 s** at the v11 field rate (~105 KB/s) ⇒ capture timeout default **300 s**;
+  pump 1 B/3 ms (hook fires only while `b[0xB2DC]==1`).
+
+### Verification
+- Oracle disasm **0 `???`** both binaries + round-trip proof.
+- Sim `work/ch44/v112_sim.sh` **10/10 PASS** (S1a/S1b/S2/S3/E1/E2/E2c/E5/E3/E4 —
+  E3/E4 re-seeded for the `0x1000000` end; S2 checks cursor:=0, str VA `0x01EA7768`,
+  TX len 23).
+- Patcher surgery (15 replacements, all-or-nothing): `NORDUMP_CAVE_BYTES` = v11.2
+  emitter (current); NEW legacy `NORDUMP_V11_CAVE_BYTES`; NEW
+  `NORDUMP_V112_STUB_CAVE_BYTES` (93 B + 30 zeros = 123); serialcave/nordumpcave
+  states+labels+targets → v11.2 (`serialhello_nordump_v112` current,
+  `nordump_v11` legacy state with FIELD-PASS label); teach-loop composites
+  version-matched (`_ndp2`); argparse help → v11.2 FULL-CHIP. **Suites 0/0.**
+- **Image `work/ch44_nordump11_2.bin` sha256 `9e8c99624183032c47af1c5531c79bf4ab0400e8553b561e5c8bd07f6a17d2bf`**; uboot assert PASS (`cmp -n 0x5000` vs
+  `Dumps/dump_pre_ch30.bin`); **sector-diff vs v11 = `0x0AC000` ONLY, 71 B
+  (offsets 0x736..0x827)** = stub cursor/TX-len/header + emitter clamps — exactly
+  as predicted (rx2hook/tailvfo/serialhook identical).
+- `--show` clean ×5: v11.2 image (serialcave=`serialhello_nordump_v112`,
+  nordumpcave=`nordump` current, serialtail/serialhook/rx2hook current); v11 image
+  (legacy recognized, `nordump_v11`); v10c; ch43_hello2; stock dump_internal.
+
+### Field material (UNTESTED)
+Stage `work/ch44_nordump11_2.sh` (BASE = radio-current v11 `7d9c282d…`; **single
+sector `0x0AC000`**; sector-diff assert 71 B; uboot double-assert; 2-attempt flash
+loop; full-flash verify; EVID prefix `ch44v112_`) + card
+`work/ch44_nordump11_2_c.sh` + capture+pump `work/ch44_nor_capture11_2.sh` (header
+23 B parse; payload size check == `0x1000000`; timeout 300 s).
+
+**Cross-check**: the v11.2 payload at `0x100000` must reproduce the v11 capture's
+first16 `89 46 50 6a 20 00 00 00 f0 0b 2b 00 83 ff 00 00` (JLFS dir data, tone
+volume — §44.23/§40.13); the card analyzer prints it.
+
+**Verdict ladder**: FULL 16 MiB → scan for other JLFS volume headers / partition
+structures beyond `[0x100000, 0x300000)` → record §44.24 + findings/40 §40.13
+addendum; PARTIAL → v11.3 pacing; HEADER ONLY → new class → STOP.

@@ -698,13 +698,27 @@ writes are dropped by design). Full design + evidence:
 intact, cold USB-off silent no-op, replug recovers. v1 (TX-start-tail emit) locked the radio
 (§43.7) — kept only as legacy states. CDC debug-logger how-to: §43.9.**
 
-### `--nor-dump` (ch. 44 external-NOR dump over `/dev/ttyACM0`; **v11 TASK EMITTER BUILT 2026-12-09, UNTESTED** — v10c FIELD FLAKY 2/4: delay ZERO effect, timing DEAD, drops LATCHED per press (§44.19-21) → route (i): press stub arms only + the CDC polling task streams 16×64 B per invocation behind rx2hook `0x01E717D4`, §44.22)
+### `--nor-dump` (ch. 44 external-NOR dump over `/dev/ttyACM0`; **v11.2 FULL-CHIP BUILT + STAGED 2026-12-10 — entire external NOR `[0x0,0x1000000)` = 16 MiB, answers "more volumes?" (§44.24); v11 TASK EMITTER FIELD-PASSED 2026-12-09 — FULL 2 MiB in <20 s, drain-task class CONFIRMED (§44.23)** — v10c FIELD FLAKY 2/4: delay ZERO effect, timing DEAD, drops LATCHED per press (§44.19-21) → route (i): press stub arms only + the CDC polling task streams 16×64 B per invocation behind rx2hook `0x01E717D4`, §44.22)
 
-**v11 (current):** two binaries in the 295 B cave run — **stub @`0x01EA7722` (94 B)** replaces the serial2 payload (serialhook VA/bytes identical; **tailvfo retargets to entry_b `0x01EA772E`**; entry_a = pure passthrough — BT-PTT/BT-PTT2 presses neither arm nor emit; serial2 variant strings dropped). entry_b (plain-PTT fire path via TAIL_VFO `0x01E75E50`): arm cursor word `0x1C080` := `0x100000` + flag byte `0x1C084` := 1 + `_norflash_open` + **TX 22 B header `NORDUMP 100000 200000\n`** + TAIL_B replay → returns IMMEDIATELY (the v10c inline dump is gone). **Emitter @`0x01EA779E` (170 B)** behind **NEW site rx2hook `0x01E717D4`** (stock `01 17 42 21` → goto32; CDC polling task `FUN_01e71734` = the ch. 45 field-proven emit context; stock guard `b[0xB2DC]==1` @`0x01E717C2` ⇒ **host must pump** 1 B/3 ms): push {r9-r0}; flag≠1 → zero-clobber replay (`r1 = r0.b0(u); r2 = 1`) + resume `0x01E717D8`; flag==1 → 16×64 B chunks (end = min(cursor+1024, `0x300000`) word `0x1C088`; buf `0x1C040`; read clobbers r4-r9 → r9 reloaded per chunk; TX preserves r4-r9), flag cleared only when cursor ≥ `0x300000`. NO footer — size-based completion (exactly 0x200000 B after header); 2 MiB = 2048 invocations. Patcher: `nordump` = v11 emitter, `nordump_v10c` legacy, `serialhello_nordump_v11` (stub+tailvfo), `nordump_stream` (rx2hook); **`--nor-dump` wanted now adds `nordumpcave`+`rx2hook`**; dependency UNCHANGED (still requires `--serial-hello`). Image `work/ch44_nordump11.bin` `7d9c282d…` (diff vs v10c = `0x076000`+`0x07A000`+`0x0AC000`, 284 B); stage `work/ch44_nordump11.sh` (BASE = v10c) + card `work/ch44_nordump11_c.sh` + capture+pump `work/ch44_nor_capture11.sh`; jl_sim 10/10, oracle 0 `???`, suites 0/0, `--show` clean ×4.
+**v11.2 (current, 2026-12-10):** same geometry as v11, FULL-CHIP scope — stub 93 B
+(cursor arm := **0**, TX **23 B** header `NORDUMP 000000 1000000\n`, str @`0x01EA7768`);
+emitter clamps `0x300000`→`0x1000000` (same 4 B form `60 e0 80 57` ⇒ 170 B, branch
+offsets identical); hook bytes identical to v11 (entry_b `0x01EA772E`) ⇒ diff vs v11 =
+sector `0x0AC000` ONLY 71 B (CONFIRMED). 16 MiB = 16,384 invocations ≈ 160 s ⇒ capture
+timeout 300 s. Patcher: `nordump` = v11.2 emitter, `nordump_v11` legacy,
+`serialhello_nordump_v112` current, `serialhello_nordump_v11` legacy. Image
+`work/ch44_nordump11_2.bin` `9e8c9962…` (uboot equal); stage `work/ch44_nordump11_2.sh`
+(BASE = v11 = radio current) + card `work/ch44_nordump11_2_c.sh` + capture
+`work/ch44_nor_capture11_2.sh`; jl_sim 10/10 (`work/ch44/v112_sim.sh`), oracle 0 `???`,
+suites 0/0, `--show` clean ×5. **UNTESTED** — verdict: FULL 16 MiB → scan for other
+JLFS volumes beyond the tone window; PARTIAL → v11.3 pacing; HEADER ONLY → STOP.
 
-Requires `--serial-hello`. Goal wire format: every **main-PTT press dumps the FULL
-external NOR** (`res_nor`, flash `0x100000..0x300000` = 2 MiB) over `/dev/ttyACM0`:
-`NORDUMP 100000 200000\n` + raw payload chunks. **v10c is a DIAGNOSTIC DELAY PROBE, not
+**v11 (FIELD PASS 2026-12-09, §44.23):** two binaries in the 295 B cave run — **stub @`0x01EA7722` (94 B)** replaces the serial2 payload (serialhook VA/bytes identical; **tailvfo retargets to entry_b `0x01EA772E`**; entry_a = pure passthrough — BT-PTT/BT-PTT2 presses neither arm nor emit; serial2 variant strings dropped). entry_b (plain-PTT fire path via TAIL_VFO `0x01E75E50`): arm cursor word `0x1C080` := `0x100000` + flag byte `0x1C084` := 1 + `_norflash_open` + **TX 22 B header `NORDUMP 100000 200000\n`** + TAIL_B replay → returns IMMEDIATELY (the v10c inline dump is gone). **Emitter @`0x01EA779E` (170 B)** behind **NEW site rx2hook `0x01E717D4`** (stock `01 17 42 21` → goto32; CDC polling task `FUN_01e71734` = the ch. 45 field-proven emit context; stock guard `b[0xB2DC]==1` @`0x01E717C2` ⇒ **host must pump** 1 B/3 ms): push {r9-r0}; flag≠1 → zero-clobber replay (`r1 = r0.b0(u); r2 = 1`) + resume `0x01E717D8`; flag==1 → 16×64 B chunks (end = min(cursor+1024, `0x300000`) word `0x1C088`; buf `0x1C040`; read clobbers r4-r9 → r9 reloaded per chunk; TX preserves r4-r9), flag cleared only when cursor ≥ `0x300000`. NO footer — size-based completion (exactly 0x200000 B after header); 2 MiB = 2048 invocations. Patcher: `nordump` = v11 emitter, `nordump_v10c` legacy, `serialhello_nordump_v11` (stub+tailvfo), `nordump_stream` (rx2hook); **`--nor-dump` wanted now adds `nordumpcave`+`rx2hook`**; dependency UNCHANGED (still requires `--serial-hello`). Image `work/ch44_nordump11.bin` `7d9c282d…` (diff vs v10c = `0x076000`+`0x07A000`+`0x0AC000`, 284 B); stage `work/ch44_nordump11.sh` (BASE = v10c) + card `work/ch44_nordump11_c.sh` + capture+pump `work/ch44_nor_capture11.sh`; jl_sim 10/10, oracle 0 `???`, suites 0/0, `--show` clean ×4.
+
+Requires `--serial-hello`. Goal wire format (v11.2): every **main-PTT press dumps the
+ENTIRE external NOR** (`[0x000000, 0x1000000)` = 16 MiB; the v11 window was
+`0x100000..0x300000` = 2 MiB) over `/dev/ttyACM0`:
+`NORDUMP 000000 1000000\n` + raw payload chunks. **v10c is a DIAGNOSTIC DELAY PROBE, not
 the dumper: the press emits the header, opens the NOR, emits the 24 B RAW norflash ctrl block
 (RAM `0x66C0`: `flash_id` LE32 | `capacity` LE32 | `spi handle` LE32 | 4 B gap | cs port |
 `r_width` | pad | `open_cnt`), does ONE 64 B read of `0x100000`, emits the SAME 24 B state
@@ -1917,3 +1931,12 @@ PIN `1234`, BLE name `H3_Plus_BLE`, cfg_tool audio tables), `eq_cfg_hw.bin`
 `app_dec[0x100:0xC2C60]` — verified). No `tone/` files: the tone table names
 393 audio resources, but the audio volume is not in the dump (open question,
 ch. 40 §40.7).
+
+**Update 2026-12-09 (ch. 40 §40.13 — CLOSED):** the audio volume WAS reachable —
+the ch. 44 `--nor-dump` v11 dump of res_nor `[0x100000,0x300000)` contains a
+`nor_sdfile`/JLFS volume named "tone" (32-byte-entry format, 79 files, 2.82 MiB:
+71 WAV + 4 wtg + 1 SBC; `index.idx` = TIDX container with the 78-label bilingual
+prompt table). **`jl_jlfs.py` does NOT parse it** — different volume format;
+extraction was ad-hoc python over the capture payload → `work/ch40_resnor/` +
+`MANIFEST.txt`. ★ The volume EXCEEDS the 2 MiB dump window (20 files beyond
+`0x300000`) — v11.2 window-widen proposal, ch. 44 §44.23 addendum.
