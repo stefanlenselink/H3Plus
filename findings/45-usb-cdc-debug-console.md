@@ -1,16 +1,22 @@
-# 45. USB CDC debug console — `--serial-console` (remote RAM peek + BT-name capture)
+# 45. USB CDC debug console — `--serial-console` (remote RAM peek/poke: r/w/t)
 
-> **Status: v3b FIELD-PASSED 2026-12-04 — the console WORKS** (two consecutive `test`
-> replies = r7 fix hardware-confirmed; statics: oracle 0 `???` / jl_sim 16/16 /
-> vendor-objdump round-trip / both suites green). Remaining open item: name-capture
-> trial T3 — **fresh pairing proved NOT to fire the capture** (run #2): incoming joins
-> never classify (§30.14.19); decisive trigger = RADIO-ORIGINATED dial (menu Paired→
-> Connect with link down) + `read b464 1` routing-byte discriminator, card T3 rewritten.
-> Image
-> `work/ch45_console.bin` `b0f0402471bea7872fbcd6a0222fe73c5ff138143980bbaa225cf33b3578254b`
-> = S1 + 4 sectors `0x61000`+`0x76000`+`0x83000`+`0xAC000` (279 B, uboot equal);
+> **Status: v4 FIELD-PASSED 2026-12-11 — r/w/t console operational; the 'w' write frame hardware-confirmed (§45.7).** v4 (user decision
+> 2026-12-10): the `'n'` BT-name-capture command + its classifier hook `0x01E7EC98`
+> are **DROPPED** (~124 B: `cap_body` + `name_entry` + `n` branch) and the `'w'`
+> RAM-write frame is **BACK** (~45 B) — read+write memory manipulation is the
+> priority. Cave 293→**207 B** (~80 B headroom); the image releases sector `0x83000`
+> (namehook gone, classifier stays stock). BT names remain available offline from
+> the external-NOR dump BT cache @`0x800000` (ch. 40 §40.14). Image
+> `work/ch45_console.bin` `a0753823b7bb9f44de7e40413b42c599e53fc44f9673da3fff200d265b780cd2`
+> = S1 + **3 sectors** `0x61000`+`0x76000`+`0xAC000` (198 B, uboot equal);
 > stage `work/ch45_console.sh`, field card `work/ch45_consolec.sh`, host helper
-> `work/ch45_console.py`.
+> `work/ch45_console.py`. Statics green: oracle 0 `???` (207 B) / jl_sim 15/15 /
+> vendor-objdump splice 0 bad / both suites 0/0 / idempotent round-trip / --show sweep.
+> **v3b `b0f04024…` FIELD-PASSED 2026-12-04 — the console WORKS** (two consecutive
+> `test` replies = r7 fix hardware-confirmed). v4 keeps the two RX taps + the r8
+> stash + the loop-head jump; only the frame set changed (name out, write in).
+> The name-capture trial T3 (radio-originated dial + `read b464 1` discriminator)
+> is closed by this decision; the revival procedure is preserved in §45.7/§45.8.
 > **v3 `49ebe82d…` FIELD 2026-12-04: FIRST console reply ever** (`test` → `"console alive"`)
 > = hook B + task-context emit **HARDWARE-CONFIRMED** — but exactly **ONE command per
 > radio boot** (2nd `test` silent; USB replug no help; radio reboot recovers). Root cause
@@ -180,28 +186,31 @@ hands-off for the stock protocol.
 | frame | bytes | reply |
 |---|---|---|
 | read | `'r'` `[addr:4]` `[len:4]` — len 1..0x400 | raw `len` bytes (RAM, SFR, or XIP flash — direct loads) |
-| name | `'n'` (1 byte) | 44 B capture block (below) |
+| write | `'w'` `[addr:4]` `[len:4]` `[data:len]` — len 1..55, addr < `0x01E00000` | `"OK\n"` (v4; memcpy to RAM) |
 | test | `'t'` (1 byte) | `"OK\n"` — liveness test (v2, user-requested) |
 | other / invalid | | `"E\n"` |
 
-**v3 DROPS the `'w'` (write) frame** (`'w'+addr4+len4+data ≤ 55 B → "OK\n"`): the
-second RX tap (§45.1d) had to be paid for inside the 295 B cave and `w` was the
-largest removable feature (guard + `li r3,0x021127A8` memcpy + OK send ≈ 45 B).
-A v4 could re-add it by inlining `ld32` / dropping `ERRS`; no second ALLZERO cave
-exists (only `0x01EA76DE` is ALLZERO across v44/v45/v50 and it carries BT-PTT2).
+**Frame history:** v3 DROPPED the `'w'` (write) frame to pay for the second RX tap
+(§45.1d) inside the 295 B cave; **v4 RESTORES it** by dropping the `'n'` name-capture
+command + its classifier hook (user decision 2026-12-10 — read+write memory
+manipulation is the priority). The `'w'` handler is a guard + `li r3,0x021127A8`
+memcpy + OK send (≈ 45 B). No second ALLZERO cave exists (only `0x01EA76DE` is
+ALLZERO across v44/v45/v50 and it carries BT-PTT2).
 
-Capture block @ RAM `0x1C000` (console build owns `0x1C000..0x1C03F`):
-`name[32]` NUL-terminated `| BD_ADDR[6] @+32 | pad @+38..40 | mode @+41`; valid ⇔
-`name[0] != 0`. Error strings live in the cave (v3b layout): `"OK\n"` @`0x01EA7840`,
-`"E\n"` @`0x01EA7844`.
+**v4 DROPS the `'n'` (name) frame** + the 44 B capture block @ RAM `0x1C000`
+(name/BD_ADDR/mode) — the classifier hook `0x01E7EC98` is no longer touched, so RAM
+`0x1C000..` is free scratch again. BT names stay available offline from the
+external-NOR dump BT cache @`0x800000` (ch. 40 §40.14: "Jabra Evolve 654s",
+"TID-PTT0cd28a-BO", "TID-PTT-PC"). Error strings live in the cave (v4 layout):
+`"OK\n"` @`0x01EA77EA`, `"E\n"` @`0x01EA77EE`.
 
 Watch use-case (user's goal): `read 102f0 10` repeatedly, or `read b464 1` to trace the
-routing byte.
+routing byte; `write` now pokes values back.
 
-## 45.3 Implementation — 293 B compiled-C blob in the ch. 23 cave
+## 45.3 Implementation — 207 B compiled-C blob in the ch. 23 cave
 
-Sources in `work/ch45/`: `console.c` (C bodies: `cap_body`, `rx_body`, `wr`, `ld32`) +
-`stubs.S` (oracle-syntax entries `rx_entry` / `name_entry` / `rx2_entry`) + `blob.ld`.
+Sources in `work/ch45/`: `console.c` (C bodies: `rx_body`, `wr`, `ld32`) +
+`stubs.S` (oracle-syntax entries `rx_entry` / `rx2_entry`) + `blob.ld`.
 Build via `bash work/ch45/build.sh` (asserts ≤ 295 B):
 
 ```bash
@@ -209,87 +218,94 @@ LLVM=/home/stefan/h3plus/pi32v2-llvm-23.1.5-5-linux-x64/bin
 $LLVM/clang -target pi32v2 -mcpu=r3 -Oz -mllvm -pi32v2-large-program -nostdlib -c console.c -o console.o
 PYTHONPATH=/home/stefan/h3plus/pi32v2-isa python3 -m pi32v2isa as stubs.S -o stubs.o
 $LLVM/ld.lld -T blob.ld stubs.o console.o -o console.elf
-$LLVM/llvm-objcopy -O binary console.elf console.bin     # 293 B (v3b)
+$LLVM/llvm-objcopy -O binary console.elf console.bin     # 207 B (v4)
 ```
 
-Layout @`0x01EA7722` (v3b): `rx_entry` (+0x00) / `name_entry` (+0x16) /
-**`rx2_entry` (+0x34)** / `cap_body` (+0x54) / `rx_body` (+0xA6) / `wr` (+0xF6) /
-`ld32` (+0x108) / `"OK\n"` (+0x11E = `0x01EA7840`) / `"E\n"` (+0x122 = `0x01EA7844`);
-ends `0x01EA7847` — 2 B headroom inside the window (hard end `0x01EA7849`, stock word
-`f800` @`0x01EA784A` untouched). Entry offsets are **unchanged since v3**, so all three
-hook encodings (`c2ea2c5b` / `c1ea4e45` / `c1eabfaf`) stay valid across the v3b fix.
-`blob.ld` needs **`SUBALIGN(2)`** (default 4 shifts `rx_entry` to `0x01EA7724`).
-`wr` is `noinline` (inlining duplicated a 6 B `li` per call site, +18 B).
+Layout @`0x01EA7722` (v4): `rx_entry` (+0x00) / **`rx2_entry` (+0x16 = `0x01EA7738`)** /
+`PASS` (+0x28) / `rx_body` (+0x36 = `0x01EA7758`) / `wr` (+0xA0 = `0x01EA77C2`) /
+`ld32` (+0xB2 = `0x01EA77D4`) / `"OK\n"` (+0xC8 = `0x01EA77EA`) / `"E\n"` (+0xCC =
+`0x01EA77EE`); ends `0x01EA77F1` — well inside the window (hard end `0x01EA7849`,
+stock word `f800` @`0x01EA784A` untouched). **Entry offsets shifted vs v3b**
+(`name_entry` removed), so hook B's encoding changes: `c2ea2c5b` (hook A, unchanged) /
+**`c1eab0af`** (hook B → `0x01EA7738`; was `c1eabfaf` → `0x01EA7756`).
+`name_entry`/`cap_body` are gone (namehook `0x01E7EC98` stays stock). `blob.ld` needs
+**`SUBALIGN(2)`** (default 4 shifts `rx_entry` to `0x01EA7724`). `wr` is `noinline`
+(inlining duplicated a 6 B `li` per call site, +18 B).
 
 - `rx_entry` (hook A): `r5=r0` stash → `rx_body(n, buf=r4)` → restore `r0` → replay
   `r1=b[sp]` → `goto 0x01E5C0CA`. (`rx_body` prologue saves `r4-r6` ⇒ the `r5` stash
   survives the call.)
-- `rx2_entry` (hook B, v3b): `r8=r0` stash n (r8 is dead in the polling loop — §45.1e;
-  v3 used `r7` = the one-command-per-boot bug) → `r1=r5` (buf) → `call rx_body` →
-  `if (r0 == 0) goto PASS` (pass-through: replay `r1=r0.b0 (u)` + `r2=1` from the
-  restored `r8`, `goto 0x01E717D8` = stock path untouched) → consumed: `li
-  r3,0x01E717AC; goto r3` = straight back to the loop head, stock processor skipped.
-  Bytes `0816 5116 80ea3500 0044 c3ffac17e701 d300`; PASS body `8016 0117 4221
-  c3ffd817e701 d300`. `rx_body` returns 1 = consumed (any non-magic chunk with data is
-  console traffic — stock never sends non-magic), 0 = pass through. `rx_entry` (hook A)
-  ignores the flag — the stock accumulator path there is unchanged.
-- `name_entry`: stash `r0`; `cap_body(len=r8, addr=r4, name=r9, mode=r1)` → restore
-  `r0`, reload `r5=0xB390` → replay `b[r5+212]=r1` → `goto 0x01E7EC9C`. `cap_body`
-  stores the routing byte **before its guards** (unconditional, exactly like stock), then
-  copies name (guarded `len<33 && name<0x01E00000`) + BD_ADDR + mode to `0x1C000`.
+- `rx2_entry` (hook B, v3b logic unchanged): `r8=r0` stash n (r8 is dead in the polling
+  loop — §45.1e; v3 used `r7` = the one-command-per-boot bug) → `r1=r5` (buf) →
+  `call rx_body` → `if (r0 == 0) goto PASS` (pass-through: replay `r1=r0.b0 (u)` +
+  `r2=1` from the restored `r8`, `goto 0x01E717D8` = stock path untouched) → consumed:
+  `li r3,0x01E717AC; goto r3` = straight back to the loop head, stock processor skipped.
+  `rx_body` returns 1 = consumed (any non-magic chunk with data is console traffic —
+  stock never sends non-magic), 0 = pass through. `rx_entry` (hook A) ignores the flag —
+  the stock accumulator path there is unchanged.
+- **v4 `rx_body` `w` branch** (before the `ERRS` fallthrough): after `a=ld32(p+1)`,
+  `l=ld32(p+5)`, `if (c=='w' && l && l<=55 && a<0x01E00000)` → `memcpy(a, p+9, l)` via
+  `((void(*)(u,u,u))0x021127A8u)` → `wr(OKS,3)` → return 1. The XIP guard (`a <
+  0x01E00000`) + the 55 B cap keep writes in RAM; the helper mirrors both.
 
 Trim story (budget 295 B): ASCII parser 1474 → binary frames −823 → help-in-firmware
 dropped (lives in helper) −60 → `memcpy` for `w` −20 → `noinline wr` −18 →
 `d[40]/d[42]` + addr-guard −12 → v2 293 B (window full) → **v3: `w` dropped −16 net
 (add `rx2_entry` +22) → 279 B** → **v3b: handled-flag return + `r8` stash + loop-head
-jump +14 → 293 B**. v2 also replaced the `n<9` error guard with the `t`
+jump +14 → 293 B** → **v4: `cap_body`+`name_entry`+`n` branch out −~124, `w` branch back
++~45 → 207 B** (ample headroom). v2 also replaced the `n<9` error guard with the `t`
 branch via the memset invariant: the scanner/loop zero the buffer before every
 `cdc_read_data`, so a short frame reads `len == 0` and falls through to `"E\n"`.
 
 ## 45.4 Verification (pre-flash, per AGENTS mandate)
 
-1. **Upstream oracle**: 0 `???` across all 293 B (`pi32v2isa disasm`,
-   `work/ch45/oracle_v3b.lst`); decode agrees with vendor objdump.
-2. **jl_sim** `work/ch45/console_sim.sh` — **16/16 PASS**: via `rx_entry`: `n`→
-   write(0x1C000,44); `r`→write(addr,len); len 0/0x401/bad-opcode → `"E\n"`; `0x5A`
-   passthrough (no write, resumes `0x01E5C0CA` with `r0=n`); `t`→`"OK\n"`;
-   `name_entry` full capture (`0x1C000` name, `0x1C020` addr, `0x1C029` mode, `0xB464`
-   store, `r0` preserved, resume `0x01E7EC9C`); garbage-`len` and app-VA-`name` guards;
-   `r8/r9` preserved. NOTE `r1` is clobbered by `cap_body` — legal: `r1` is dead after
-   the stock store (the vendor special path itself enters the resume with `r1=6`).
-   Via `rx2_entry`: `t`/`r` frame → write fires; `0x5A` passthrough resumes
-   `0x01E717D8` with replayed `r1=n, r2=1` (PASS path intact); **C17 full round trip =
-   THE r7-regression gate** (`r` frame with handle `[0x10458]=0` so `cdc_write_data`
-   executes as a no-op, `--regs r7=0xB2DC` seeded, consumed frame must stop at the
-   **loop head `0x01E717AC`** — stock processor skipped — asserting
-   **`r7=0xB2DC`, `r4=0x10F8C`, `r6=0x102F0` all preserved**; v3 failed exactly this,
-   the sim caught it because C17 now asserts the register the stub itself writes);
-   **C18** `t` consumed → loop head + `r7` preserved.
+1. **Upstream oracle**: 0 `???` across all 207 B (`pi32v2isa disasm`,
+   `work/ch45/oracle_v4.lst`); decode agrees with vendor objdump.
+2. **jl_sim** `work/ch45/console_sim.sh` — **15/15 PASS** (v4): via `rx_entry`: `r`→
+   write(addr,len); len 0/0x401/bad-opcode → `"E\n"`; `0x5A` passthrough (no write,
+   resumes `0x01E5C0CA` with `r0=n`); `t`→`"OK\n"`; **W1** `w` 0x1C030 → memcpy-stub
+   fires + `--expect-mem` confirms the bytes landed (the `li r3,0x021127A8` call is
+   redirected to a seeded copy stub @`0x1C200`, since `0x021127A8` is RAM-resident lib
+   code absent from the flash image); **W2** `w` to `0x01E00000` (XIP) → refused `"E\n"`;
+   **W3** `w` len 56 (over cap 55) → refused. Via `rx2_entry` (@`0x01EA7738`): `t`/`r`
+   frame → write fires; `0x5A` passthrough resumes `0x01E717D8` with replayed `r1=n,
+   r2=1` (PASS path intact); **C17 full round trip = THE r7-regression gate** (`r` frame
+   with handle `[0x10458]=0` so `cdc_write_data` executes as a no-op, `--regs r7=0xB2DC`
+   seeded, consumed frame must stop at the **loop head `0x01E717AC`** — stock processor
+   skipped — asserting **`r7=0xB2DC`, `r4=0x10F8C`, `r6=0x102F0` all preserved**; v3
+   failed exactly this, the sim caught it because C17 asserts the register the stub itself
+   writes); **C18** `t` consumed → loop head + `r7` preserved. (The v3b name tests
+   C1/C10–C12 are removed with the `n` command.)
 3. **Vendor objdump round-trip** on the spliced image (`work/ch45/splice_check.py`):
-   four regions decode clean — hook A (19 insns, resume `04 16` @`0x01E5C0CA`),
-   **hook B (21 insns, resume `04 8c` @`0x01E717D8` aligned)**, name hook (12 insns,
-   resume `20 55` @`0x01E7EC9C`), cave code `0x01EA7722..0x01EA7840` (102 insns);
-   `f800` @`0x01EA784A` intact.
+   three regions decode clean — hook A (19 insns, resume `04 16` @`0x01E5C0CA`),
+   **hook B (21 insns, resume `04 8c` @`0x01E717D8` aligned)**, cave code
+   `0x01EA7722..0x01EA77EA` (73 insns); `f800` @`0x01EA784A` intact. Hook round-trips
+   confirmed: `c2ea2c5b`→`0x1ea7722`, `c1eab0af`→`0x1ea7738`.
 4. **Suites**: `tools/verify_actions.py` 0 failures, `tools/verify_cli.py` FAILURES: 0.
    Lesson re-learned the hard way (fixes lost to an environment revert): the `concave`
    window participates in `find_app_start` app-region recognition, so **every composite
-   window content any option can build must be a taught state** — `inchrdlappswap`
-   takes the `_CUR` base (`1052` guard), not `INCHRDL` (`7041`), and `--gate-close` +
-   `--cmd5-target` combos need `gated+cmd5target(+d1thunk)` composites. Debug idiom:
+   window content any option can build must be a taught state** — and the concave `new`
+   must be padded to the taught 293 B window width (`.ljust(293, b"\x00")`) or
+   `apply_patch`'s exact-match check fails on the shorter v4 blob. Debug idiom:
    build the failing image, `p.decrypt_rel(raw, 0x5000, p.va_to_off(0x01EA7722), 293)`,
    diff against the taught states.
-5. **`--show` sweep** clean (no "partly modified") on the v3b image (all four sites
-   TARGET) + S1 / hello2 / e7ref / jk18 — sibling payloads in the window are
-   recognized as `current`. Pre-existing quirk, unrelated: `--show` on
-   `work/ch44_nordump.bin` fails app-region recognition even with the HEAD tool
-   (composite-overlay build artifact).
+5. **`--show` sweep** clean (no "partly modified") on the v4 image (concave/rxhook/
+   rx2hook/jkhook all TARGET under `--serial-console`) + S1 / hello2 / e7ref / jk18 all
+   rc=0 — sibling payloads in the window are recognized as `current`. Pre-existing quirk,
+   unrelated: `--show` on `work/ch44_nordump.bin` fails app-region recognition even with
+   the HEAD tool (composite-overlay build artifact).
+6. **Idempotent round-trip**: re-running the patcher on the v4 output reports all 19
+   sites (16 S1 + concave/rxhook/rx2hook) "already at target state, skipping", 0
+   re-applied ⇒ the patches are present in correct plaintext.
 
 ## 45.5 Patcher option
 
-`tools/patch_h3plus_firmware_bluetooth.py`: `--serial-console` (UNTESTED), sites
-`concave` (293 B @`0x01EA7722`), `rxhook` (`0x01E5C0C6` `dce90010`→`c2ea2c5b`),
-**`rx2hook` (`0x01E717D4` `01174221`→`c1eabfaf`)**, `jkhook` state `serialconsole`
-(`0x01E7EC98` `52ee541d`→`c1ea4e45`). Mutually exclusive with every other cave-window
+`tools/patch_h3plus_firmware_bluetooth.py`: `--serial-console` (v4, FIELD-PASSED 2026-12-11),
+sites `concave` (207 B @`0x01EA7722`, padded to the taught 293 B window), `rxhook`
+(`0x01E5C0C6` `dce90010`→`c2ea2c5b`), **`rx2hook` (`0x01E717D4` `01174221`→`c1eab0af`
+→ `0x01EA7738`)**. **v4 removes the `jkhook` `serialconsole` state** — the namehook
+`0x01E7EC98` stays STOCK in console builds (sector `0x83000` released), so `wanted` is
+now `["concave","rxhook","rx2hook"]`. Mutually exclusive with every other cave-window
 option (`--serial-hello`, `--nor-dump`, `--bind-c`, `--jabra-keep`, `--incoming-*`,
 `--redial-*`, `--led-probe`, `--cmd5-target`, `--gate-close`, `--r1-*`,
 `--d1-target-wait`); coexists with all S1 features
@@ -302,27 +318,27 @@ state table keep `--show` honest across all window occupants (lesson §39.19/§4
 python3 tools/patch_h3plus_firmware_bluetooth.py work/ch32_bt_e7.bin work/ch45_console.bin \
   --bt 4 --PTT=BT-PTT --PTT2=BT-PTT2 --OD-PTT=PTT --conn-num=2 --no-kick \
   --force-page-scan --force-role-keep --no-disconnect-13 --no-pairing-kick --serial-console
-# sha256 b0f0402471bea7872fbcd6a0222fe73c5ff138143980bbaa225cf33b3578254b
-# diff vs S1 = exactly 4 sectors: 0x61000 (rxhook), 0x76000 (rx2hook), 0x83000 (namehook),
-#   0xAC000 (cave); 279 B
+# sha256 a0753823b7bb9f44de7e40413b42c599e53fc44f9673da3fff200d265b780cd2
+# diff vs S1 = exactly 3 sectors: 0x61000 (rxhook), 0x76000 (rx2hook),
+#   0xAC000 (cave); 198 B   (0x83000 namehook RELEASED in v4)
 # uboot 0x0000-0x4FFF == Dumps/dump_pre_ch30.bin  ✔
 sudo bash work/ch45_console.sh        # stage: uboot double-assert, sector writes, full readback verify
-bash work/ch45_consolec.sh            # field card, T0 = `test` FIRST
+bash work/ch45_consolec.sh            # field card, T0 = `test` FIRST, T2 = write test
 ```
 
 Build base is **S1 `work/ch32_bt_e7.bin`**, not stock (S1 carries asm-route artifacts —
 `-BT` postfix + relocations — that the patcher does not reproduce; building from stock
 adds spurious sector diffs, and S1 has no `--no-cleanup-kick`).
 
-Host helper (Linux, stdlib-only; v3b verbs `read`/`name`/`test`/`raw`; `read` refuses
+Host helper (Linux, stdlib-only; v4 verbs `read`/`write`/`test`/`raw`; `read` refuses
 addresses outside RAM `<0x55000` / XIP `0x01E00000..0x01ECFFFF` unless `CH45_FORCE=1` —
-unmapped reads reboot the radio, §45.8):
+unmapped reads reboot the radio, §45.8; `write` is RAM-only `<0x55000`, 1..55 B):
 
 ```bash
 python3 work/ch45_console.py                      # interactive REPL on /dev/ttyACM0
 python3 work/ch45_console.py test                 # liveness: 't' -> "OK\n" <= 1 s
-python3 work/ch45_console.py read 102f0 10        # one-shot
-python3 work/ch45_console.py name                 # THE TRIAL
+python3 work/ch45_console.py read 102f0 10        # one-shot read
+python3 work/ch45_console.py write 1c030 deadbeef # one-shot RAM write -> "OK\n"
 ```
 
 ## 45.7 Field verdict
@@ -338,27 +354,29 @@ Ledger:
 | ch45 v3 root cause | 2026-12-04 | **r7 CLOBBER (§45.1e, disasm-confirmed):** the v3 `rx2_entry` stashed `n` in `r7`, but `r7` holds the flag pointer `0xB2DC`, loaded ONCE @`0x01E717A6` before the loop head `0x01E717AC` — both back-edges skip the reload ⇒ after the first command the loop polled `b[n]` forever ⇒ notification never seen again. v3b stashes in `r8` (loop + init use only r0-r7, grep-proven) and consumed console frames jump straight to the loop head, skipping the stock 5AAA5 processor `0x01E716CC` | this chapter |
 | ch45 card v3b | 2026-12-04 15:15 | **FIELD — CONSOLE WORKS.** S0=y **T0t=y + T0t2=y = TWO consecutive `console alive` replies ⇒ r7 fix HARDWARE-CONFIRMED, multi-command console operational.** T0=y (`read 102f0 10` → plausible bytes, radio responsive). **T1 CRASH = CARD BUG, not console bug:** card asked `read 9b810 14` — that is a CPU address beyond RAM (empirical RAM top ≥`0x55000`, app data-refs reach `0x54FE4`) and not XIP ⇒ unmapped read faulted the CPU ⇒ radio rebooted. Correct VA for the version string = `1e9b810`. `read 1c000 2c` returned random bytes = NORMAL uninitialized RAM (differs per boot — T1 vs post-crash-T3 garbage differed). T3 `name` empty after boot-auto-reconnect ⇒ **no name-result event on that path** (consistent with §30.14.19) — decisive retest = fresh pairing (card T3 rewritten). T4=y R1=y R2=y R3=y | `work/logs/ch45_card_20261204_151529.txt` |
 | ch45 card v3b #2 | 2026-12-04 16:02 | **FRESH-PAIRING RETEST — pairing does NOT fire the capture.** S0=y T0t=y T0t2=y T0a=y T0b=y (console multi-command again). T1=y fully: `read 1e9b810 14` → **`V1.0.50-BT` readable** (XIP read works; card address fix confirmed); `1c000` still uninit garbage. User deleted + re-paired the Jabra BEFORE the run ⇒ T3 `name` STILL empty ⇒ **incoming joins (pairing AND auto-reconnect) never produce a name-result** — exactly the §30.14.19 model; the classifier (hence our capture hook) runs only on a RADIO-ORIGINATED dial that reads the remote name. Card T3 rewritten: radio-dial procedure (headset off → menu Paired→Connect → headset on) + **`read b464 1` routing-byte discriminator** before/after (changed ⇒ classifier ran ⇒ capture must be filled; unchanged ⇒ no classification anywhere). SIDE OBSERVATIONS: user saw a burst of garbage chars on screen while pressing PTT (T4 answer field contains the paste) — console emits ONLY in reply to frames, so candidate = RF→USB coupling noise on the open port during 5 W TX (check `dmesg` after a PTT burst); R2=n pending user clarification (what froze/rebooted, when). R1=y R3=y | `work/logs/ch45_card_20261204_160224.txt` |
+| ch45 v4 | 2026-12-10 | **BUILT+STAGED, field-UNTESTED** — user decision: drop the BT-name capture ('n' + classifier hook 0x01E7EC98, ~124 B) to restore the 'w' RAM-write frame (~45 B) ⇒ r/w/t console. Cave 293→207 B, sector 0x83000 RELEASED (3 sectors 0x61000+0x76000+0xAC000, 198 B). Statics all green (oracle 0 ???, jl_sim 15/15, splice 0 bad, suites 0/0, idempotent, --show sweep). Names remain in the NOR-dump BT cache @0x800000 (ch.40 §40.14); the T3 name trial is CLOSED by this decision (revival procedure preserved in the gate table). Radio still holds v3b `b0f04024` | this chapter |
+| ch45 card v4 | 2026-12-11 07:46 | **FIELD — v4 PASS, the 'w' write frame HARDWARE-CONFIRMED.** S0=y T0t=y T0t2=y (console alive ×2, r7 fix holds) T0a=y T0b=y (radio responsive) T1=y (b464=00; XIP 1e9b810 → 'V1.0.50-BT' readable). **T2 WRITE PASS: 'write 1c030 deadbeef' → wrote-OK reply + 'read 1c030 4' → 'de ad be ef' EXACT = the v4 'w' RAM-write frame WORKS; 'write 1e00000 41' → helper refused 'outside RAM' (XIP) = T2b=y.** Operator answered T2a 'n outside RAM' = a mix-up: 0x1C030 is INSIDE the RAM guard (<0x55000; console scratch 0x1C000..0x1C03F) and the write+readback passed — the 'outside RAM' refusal is the separate T2b XIP test. T4=y R2=y R3=y; **R1 (BT-PTT w/ headset mic) left BLANK/untested.** Radio now holds v4 'a0753823' | `work/logs/ch45_card_20261211_074610.txt` |
 
 | # | gate | expected | result |
 |---|---|---|---|
 | T0t | `test` → `"OK\n"` ≤1 s | console answers via hook B | ☑ 2026-12-04 |
 | T0t2 | second `test` also answers | r7-style loop-kill bug gone (v3 failed exactly here) | ☑ 2026-12-04 |
 | T0 | `read 102f0 10` reply, radio responsive after | validates blocking `0x01E5BEF2` from the polling-task ctx | ☑ 2026-12-04 |
-| T1 | RAM + XIP reads (`1c000 2c` = capture block, `1e9b810 14` shows `V1.0.50-BT`) | hexdump correct | ◐ 2026-12-04 — RAM read OK (garbage = uninit, normal); card's old `9b810` address crashed (fixed: correct VA `1e9b810` + helper guard) |
-| T3 | **trial**: radio-dial a paired device (headset off → menu Paired→Connect → headset on) → `name`; discriminator `read b464 1` before/after | name + BD_ADDR + mode (TID-PTT `6f:e5:e7:fb:12:4f`); `b464` must change ⇒ classifier ran | ☐ — fresh pairing proved incoming joins never classify; radio-dial retest pending |
+| T1 | RAM + XIP reads (v4: `b464 1` routing byte, `1e9b810 14` shows `V1.0.50-BT`) | hexdump correct | ◐ 2026-12-04 — RAM read OK (garbage = uninit, normal); card's old `9b810` address crashed (fixed: correct VA `1e9b810` + helper guard) |
+| T2 | **WRITE test (v4 restored)**: `write 1c030 deadbeef` → `read 1c030 4` (expect `de ad be ef`) + `write 1e00000 41` (XIP must be REFUSED) | write replies OK, readback matches, XIP refused | ☑ 2026-12-11 — wrote-OK + readback 'de ad be ef' EXACT; XIP refused by the helper guard (T2a/T2b both pass) |
+| T3 | ~~trial~~ **CLOSED by the v4 decision** (name capture + hook 0x01E7EC98 dropped; names in the NOR-dump BT cache @0x800000). Revival procedure: radio-dial a paired device (headset off → menu Paired→Connect → headset on), discriminator `read b464 1` before/after | (historical) name + BD_ADDR + mode; `b464` change ⇒ classifier ran | ☐ — fresh pairing proved incoming joins never classify; radio-dial retest never ran (v4 dropped the hook) |
 | T4 | stock framed path hands-off (`5A` chunks) | vendor tool unaffected | ☑ 2026-12-04 |
 | R1 | BT-PTT keys | unchanged | ☑ 2026-12-04 |
 | R2 | no freeze anywhere | — | ☑ 2026-12-04 (crash was the card's unmapped read, not a freeze) |
 | R3 | cold-boot auto-reconnect | unchanged | ☑ 2026-12-04 |
 
-If T0t is silent again on v3b: hook B did not fire either ⇒ next discriminator is the
+If T0t is silent again: hook B did not fire either ⇒ next discriminator is the
 notification flag — read `b[0xB2DC]` is impossible without a live console, so probe by
 `raw`-sending a stock `5A AA A5` frame and watching for the vendor response (proves the
-polling loop + stock processor are alive), then re-check the install-site choice. If T3
-shows an empty name: check the `b464` discriminator — unchanged across the dial ⇒ the
-classifier never ran (incoming joins never classify, §30.14.19 — use the radio-dial
-procedure: headset off → menu Paired→Connect → headset on); changed with an empty capture
-⇒ a real namehook bug (verify sector `0x83000` bytes on the radio via stage precheck).
+polling loop + stock processor are alive), then re-check the install-site choice. The v3b
+T3 name trial is **CLOSED by the v4 decision** (name capture + hook 0x01E7EC98 dropped);
+if it is ever revived, see the radio-dial procedure + `b464` discriminator preserved in
+the gate table above (incoming joins never classify, §30.14.19).
 
 ## 45.8 Risks / notes
 
@@ -380,22 +398,26 @@ procedure: headset off → menu Paired→Connect → headset on); changed with a
   `0x01E00000..0x01ECFFFF`. The host helper now REFUSES addresses outside these
   (override `CH45_FORCE=1`); the firmware itself stays unguarded — that is the debug
   contract.
-- RAM contents are **not zeroed at power-on** — reading `0x1C000` before any BT name
-  event returns random garbage (differs per boot). A valid capture starts with
-  printable ASCII.
-- Name capture fires on **name-result events** only, and those occur **only on a
-  RADIO-ORIGINATED dial** that reads the remote name. Field evidence 2026-12-04: boot
-  auto-reconnect produced NONE, and a **fresh Delete + re-pair ALSO produced NONE**
-  (incoming joins never classify — exactly the §30.14.19 model). Decisive trigger =
-  menu Paired→Connect with the target off then on (radio pages it); `read b464 1`
-  before/after is the discriminator (routing byte changed ⇒ classifier ran ⇒ capture
-  must be filled). Block persists until overwritten.
+- RAM contents are **not zeroed at power-on** — reading scratch RAM (e.g. `0x1C000`)
+  before anything writes it returns random garbage (differs per boot).
+- **Name capture DROPPED in v4** (user decision 2026-12-10): the 'n' command + the
+  classifier hook 0x01E7EC98 were removed to pay for the 'w' write frame. Historical
+  note: capture fired on **name-result events** only, which occur **only on a
+  RADIO-ORIGINATED dial** — boot auto-reconnect and fresh pairing / incoming joins
+  produce NONE (§30.14.19). BT names remain available offline from the external-NOR
+  dump BT cache @0x800000 (ch.40 §40.14: "Jabra Evolve 654s", "TID-PTT0cd28a-BO",
+  "TID-PTT-PC"). Revival procedure preserved in §45.7.
+- **`write` is RAM-only** — the v4 'w' frame `memcpy`s to a raw pointer via
+  `0x021127A8`, so it is guarded to `addr < 0x55000` and `len 1..55`; XIP
+  (`0x01E00000+`) and over-cap writes are refused (`"E\n"`). The helper mirrors these
+  guards (override `CH45_FORCE=1`); the firmware itself stays unguarded — the debug
+  contract. A bad poke can corrupt live state or crash the radio — poke scratch RAM.
 
 ## 45.9 PTT on-screen garbage — verification procedure (open question from run #2)
 
 Run #2 (2026-12-04 16:02): the user saw a burst of garbage chars on screen while
 pressing PTT (the paste landed in the card's T4 field: `;kj\f1j2jf;J|:k;\JFK;1j:DL`).
-The console firmware emits **only** in reply to `r`/`n`/`t` frames — nothing in the
+The console firmware emits **only** in reply to `r`/`w`/`t` frames — nothing in the
 patch writes on a key press. Competing hypotheses:
 
 1. **Stock framed event push** — the radio sends real packets on key/TX events (the

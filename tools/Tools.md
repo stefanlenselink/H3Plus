@@ -821,39 +821,32 @@ per-press byte analyzer decoding BOTH 24 B state blocks + payload verdict). v10
 `work/ch44_nordump2.bin` `307dde78…` and v1 `work/ch44_nordump.bin` `405c13f2…` kept as
 legacy states. Full design: [findings/44](../findings/44-cdc-nor-dump.md).
 
-### `--serial-console` (ch. 45 full-duplex debug console over `/dev/ttyACM0`, v3b FIELD-PASSED 2026-12-04 — the console WORKS)
+### `--serial-console` (ch. 45 full-duplex debug console over `/dev/ttyACM0`, v4 FIELD-PASSED 2026-12-11; v3b FIELD-PASSED 2026-12-04 — the console WORKS)
 
-Standalone option (does NOT require `--serial-hello`; mutually exclusive with it and every
-other cave-window option): the firmware answers **binary frames** on the CDC port —
-`r`+addr4+len4 → raw read reply (1..0x400, RAM/XIP), `n` → the 44 B BT-name capture block
-(name[32] NUL | BD_ADDR[6] @32 | routing mode @41 @RAM `0x1C000`), `t` → `OK\n` liveness,
-anything else → `E\n`. Chunks starting `0x5A` are the stock framed protocol and stay
-hands-off. **v3 RX taps BOTH receive paths: scanner hook @`0x01E5C0C6` + LIVE polling-loop
-hook @`0x01E717D4`** — normal USB mode installs a notification callback and reads via the
-polling-loop task `FUN_01e71734` (`cdc_read_data` @`0x01E717D0`), the scanner is never
-invoked; that was the v2 all-silence root cause (§45.1d). **v3 field 2026-12-04: FIRST
-console reply ever (`test` → "console alive") — but exactly ONE command per boot: the
-stub's `r7` stash clobbered the loop's flag pointer (§45.1e).** The `w` (write) frame was
-DROPPED in v3 to pay for the second tap inside the 295 B cave. Name capture = classifier
-store-site hook @`0x01E7EC98` (the event buffer is transient — capture is the only way).
-TX = direct blocking `cdc_write_data` `0x01E5BEF2` from the polling-task context
-(hello2-proven-safe class — v3's first reply confirmed the context live). **v3b** stashes
-`n` in `r8` and jumps consumed frames straight back to the loop head `0x01E717AC`,
-skipping the stock 5AAA5 processor `0x01E716CC`. 293 B compiled-C cave @`0x01EA7722`
-(`work/ch45/console.c`, ch. 37 toolchain; `bash work/ch45/build.sh`). Verification:
-oracle 0 `???`, jl_sim 16/16 (`work/ch45/console_sim.sh`, incl. C17/C18 r7/r4/r6
-preservation regression gates), vendor-objdump splice round-trip (`work/ch45/splice_check.py`,
-4 regions 0 bad), both suites 0 failures. Image `work/ch45_console.bin`
-sha `b0f04024…` = S1 `work/ch32_bt_e7.bin` + `--bt 4 --PTT=BT-PTT --PTT2=BT-PTT2
---OD-PTT=PTT --conn-num=2 --no-kick --force-page-scan --force-role-keep
---no-disconnect-13 --no-pairing-kick --serial-console` (4 sectors `0x61000`+`0x76000`+
-`0x83000`+`0xAC000`, 279 B); stage `work/ch45_console.sh` + card `work/ch45_consolec.sh`
-(T0 = `test` TWICE — T0t + T0t2) + host helper `work/ch45_console.py` (text UX: `read <addr> <len>`,
-`name`, `test`, `raw`; refuses reads outside RAM `<0x55000`/XIP unless `CH45_FORCE=1` — an unmapped
-read faults the CPU, hardware-confirmed by the v3b-run card bug). **v3b field 2026-12-04: T0t+T0t2
-double reply ⇒ multi-command console operational; T3 name-capture: fresh pairing AND auto-reconnect
-both fire no name-result (incoming joins never classify, §30.14.19) — decisive retest =
-radio-dial + `read b464 1` discriminator).** Full design: [findings/45](../findings/45-usb-cdc-debug-console.md).
+Full-duplex USB CDC debug console — remote RAM peek/poke from a Linux PC (ch.45 §45). Realizes §43.13 ideas 1+3 as ONE option: Linux sends binary frames, firmware answers.
+
+**v4 wire protocol (little-endian; user decision 2026-12-10):**
+- `r` + addr:4 + len:4 → reply raw len bytes (len 1..0x400, RAM/XIP)
+- `w` + addr:4 + len:4 + data:len → RAM write (len 1..55, addr<0x01E00000) → reply OK
+- `t` → reply OK (liveness test)
+- anything else → reply E
+- chunks starting `0x5A` are left to the stock framed protocol (hands-off)
+
+**v4 change:** DROPPED the BT-name capture (`n` 44 B block + classifier hook 0x01E7EC98, ~124 B) and RESTORED the `w` RAM-write frame (~45 B). Cave 293→207 B, releases flash sector 0x83000. BT names remain available offline from the NOR-dump BT cache @0x800000 (ch.40 §40.14). The T3 name trial is CLOSED by this decision (revival procedure in findings/45 §45.7).
+
+**RX taps (both CDC paths):** normal USB mode reads via the polling-loop task `FUN_01e71734` `cdc_read_data` @0x01E717D0, never the scanner `FUN_01e5c0ac` (v2 silence root cause, §45.1d). Hook A @0x01E5C0C6 (scanner, `dce90010`→`c2ea2c5b`, resume 0x01E5C0CA); hook B @0x01E717D4 (polling loop, `01174221`→`c1eab0af` →0x01EA7738, resume 0x01E717D8). v3b stashes `n` in `r8` (the v3 `r7` stash clobbered the loop flag pointer 0xB2DC = one-command-per-boot bug, §45.1e); consumed frames jump to the loop head 0x01E717AC, skipping the stock 5AAA5 processor 0x01E716CC.
+
+**TX:** direct blocking `cdc_write_data` 0x01E5BEF2 from the polling-task context (hello2-safe class; silent no-op when the USB host port is closed). Bench gate T0.
+
+**Cave:** 207 B compiled C (`work/ch45/console.c`, ch. 37 toolchain) @0x01EA7722. Layout (offsets from 0x01EA7722): rx_entry +0, rx2_entry +0x16=0x01EA7738, PASS +0x28, rx_body +0x36=0x01EA7758, wr +0xA0=0x01EA77C2, ld32 +0xB2=0x01EA77D4, OK +0xC8=0x01EA77EA, E +0xCC=0x01EA77EE.
+
+**Verification (all green):** upstream pi32v2isa oracle 0 `???` over 207 B; jl_sim `work/ch45/console_sim.sh` 15/15 (W1-W3 write tests + C17/C18 r7/r4/r6-preservation regression); vendor objdump splice 3 regions 0 bad (hook A 19 / hook B 21 / cave 73 insns); patcher suites 0/0; idempotent round-trip (19 sites already-at-target).
+
+**Image:** `work/ch45_console.bin` sha256 `a0753823…` = S1 + 3 sectors 0x61000+0x76000+0xAC000 (198 B, uboot 0x0000-0x4FFF equal; v3b `b0f04024` = 4 sectors 279 B; radio now holds v4 `a0753823`). Stage `work/ch45_console.sh`; field card `work/ch45_consolec.sh` (T0 = test twice; T2 = WRITE test: write 1c030 deadbeef + readback de ad be ef + XIP-refuse).
+
+**Host helper:** `work/ch45_console.py` (Linux, stdlib-only) — text-UX verbs `read`/`write`/`test`/`raw`. Read guard: RAM `<0x55000` / XIP 0x01E00000..0x01ECFFFF (override `CH45_FORCE=1`); write: RAM-only `<0x55000`, 1..55 B. Example: `python3 work/ch45_console.py write 1c030 deadbeef`.
+
+**History:** v1/v2 all-silent ⇒ §45.1d root cause (polling-loop task, not scanner). v3 FIRST reply but one-command/boot ⇒ §45.1e r7 clobber. v3b r8 fix FIELD-PASSED 2026-12-04 (T0t+T0t2 double reply = multi-command console operational); v3b T1 crash = CARD bug (unmapped `9b810` → correct VA `1e9b810`, read-anywhere hazard, helper guard added); v3b T3 name: incoming joins never classify (§30.14.19) — moot in v4 (name dropped).
 
 ## 2. Firmware patching
 

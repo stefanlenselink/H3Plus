@@ -1270,57 +1270,52 @@ assert (NORDUMP_SERIAL2_CAVE_BYTES[:0x52] == SERIAL2_CAVE_BYTES[:0x52]
 # ---- ch. 45 USB CDC debug console (--serial-console, findings/45) ----------
 # Merges findings/43 SS43.13 ideas 1+3 (full-duplex console + RAM/flash peek):
 # an ASCII front-end helper (work/ch45_console.py) frames binary commands over
-# /dev/ttyACM0; a 293 B compiled-C cave (work/ch45/, ch. 37 toolchain) answers
+# /dev/ttyACM0; a 207 B compiled-C cave (work/ch45/, ch. 37 toolchain) answers
 # them from inside the stock CDC RX scanner context.  Wire (little-endian;
 # chunks starting 0x5A stay hands-off for the stock 5A AA A5 protocol):
 #   'r' [addr:4][len:4]   -> reply raw bytes (1..0x400; RAM/XIP direct loads)
-#   'w' [addr:4][len:4][data] -> RAM/SFR write (len<=55, addr<0x01E00000) -> "OK\n"
-#   'n'                   -> 44 B name-capture block @0x1C000
-#                            (name[32] NUL | BD_ADDR[6] | pad | mode @+41)
+#   'w' [addr:4][len:4][data] -> RAM write (len<=55, addr<0x01E00000) -> "OK\n"
 #   other / malformed     -> "E\n"
+# v4 (2026-12-10): the 'n' BT-name-capture command + its classifier hook
+# @0x01E7EC98 are DROPPED (~124 B: cap_body + name_entry + n branch) and the
+# 'w' RAM-write frame is BACK (~45 B) - net ~80 B headroom; the namehook is
+# released (sector 0x83000 freed).  BT names stay available offline from the
+# external-NOR dump BT cache @0x800000 (ch.40 SS40.14).
 # RX tap: scanner FUN_01e5c0ac @0x01E5C0C6, right after
 # `call 0x01E5BC4A  ; n = cdc_read_data(0, buf, 64)` (r0=n, r1=buf): the 4 B
 # `dc e9 00 10` (r1 = b[sp]) becomes goto32 rx_entry; the stub re-executes it
-# and resumes at 0x01E5C0CA (`04 16` r4=r0).  Name capture: classifier
-# FUN_01e7ec28 store site @0x01E7EC98 (`52 ee 54 1d` b[r5+212]=r1, the JK-3
-# site): r4=BD_ADDR, r8=len, r9=name ptr, r1=mode, r0=b[0x10E00] live - the
-# stub captures name+addr to RAM 0x1C000, restores r0/r5, replays the store
-# (cap_body already wrote b[0xB464]=mode with the stock-unconditional
-# semantics) and resumes at 0x01E7EC9C.  TX = direct blocking cdc_write_data
+# and resumes at 0x01E5C0CA (`04 16` r4=r0).  (v4: the name-capture hook
+# @0x01E7EC98 is GONE - name_entry/cap_body removed; the classifier store
+# stays STOCK.)  TX = direct blocking cdc_write_data
 # 0x01E5BEF2 (gated by handle + bmTransceiver b[0x1AF88]&0x12 -> silent no-op
 # when the host port is closed; SS43.9 lists the usb task as blocking-safe).
 # UNTESTED on hardware (findings/45); bench gate T0 = frame reply <= 1 s.
 CONSOLE_CAVE_VA = 0x01EA7722
 CONSOLE_CAVE_BYTES = bytes.fromhex(
-        "0516411680ea4f005016dce90010c3ffcac0e501d30005161316801641169216"
-        "80ea18005016c5ff90b30000c3ff9cece701d3000816511680ea35000044c3ff"
-        "ac17e701d300801601174221c3ffd817e701d3006704c4ff64b40000cb4000fc"
-        "2040c5ffffffdf0105ec1b20004760e0e05b06162707d70706eafcff401cc2ff"
-        "9c0b0100801c42208a404026c2ff20c001001407a40700eafcffc0ff29c00100"
-        "8b4047048000760414160116402011424e4006f81fb406f806e886f809dc60e0"
-        "e00b492c0495c0ff4078ea01412304904885019a86f808e40516f83f70fc04fe"
-        "4881019251160484c0ff4478ea014122018240215604100412160116c3fff2be"
-        "e5014020c3000004094111a80a4021190a4222b0084300b82019101980004f4b"
-        "0a00450a00"
+        "0516411680ea17005016dce90010c3ffcac0e501d3000816511680ea0c00"
+        "0044c3ffac17e701d300801601174221c3ffd817e701d300760414160116"
+        "4020114f4e4006f82cb486f805e8c0ffea77ea01412314834881118d0516"
+        "4885118a0216f83f86f806e4b0ecff8350162116c0ea140086f80eee00fc"
+        "0c6cc0ffffffdf0100ec07504989c3ffa82711025016c300e79cc0ffee77"
+        "ea014122018240215604100412160116c3fff2bee5014020c30000040941"
+        "11a80a4021190a4222b0084300b82019101980004f4b0a00450a00"
         )
-assert len(CONSOLE_CAVE_BYTES) == 293
+assert len(CONSOLE_CAVE_BYTES) == 207
 assert CONSOLE_CAVE_VA + len(CONSOLE_CAVE_BYTES) <= 0x01EA7849
 assert CONSOLE_CAVE_BYTES[:2] == bytes.fromhex("0516")       # rx_entry r5=r0
-assert CONSOLE_CAVE_BYTES[0x16:0x18] == bytes.fromhex("0516")  # name_entry
-assert CONSOLE_CAVE_BYTES[0x11E:0x122] == bytes.fromhex("4f4b0a00")  # "OK\n"
-assert CONSOLE_CAVE_BYTES[0x122:0x125] == bytes.fromhex("450a00")   # "E\n"
+assert CONSOLE_CAVE_BYTES[0x16:0x18] == bytes.fromhex("0816")  # rx2_entry r8=r0
+assert CONSOLE_CAVE_BYTES[0xC8:0xCC] == bytes.fromhex("4f4b0a00")  # "OK\n"
+assert CONSOLE_CAVE_BYTES[0xCC:0xCF] == bytes.fromhex("450a00")   # "E\n"
 RXHOOK_VA = 0x01E5C0C6
 RXHOOK_NATIVE = bytes.fromhex("dce90010")   # r1 = b[sp] (u) - displaced insn
 RXHOOK_RESUME = 0x01E5C0CA                   # 04 16  r4 = r0
 RXHOOK_NEW = encode_goto32(RXHOOK_VA, CONSOLE_CAVE_VA)
 assert len(RXHOOK_NEW) == 4 and RXHOOK_NEW == bytes.fromhex("c2ea2c5b")
-NAMEHOOK_NEW = encode_goto32(0x01E7EC98, CONSOLE_CAVE_VA + 0x16)
-assert NAMEHOOK_NEW == bytes.fromhex("c1ea4e45")
 RX2HOOK_VA = 0x01E717D4           # polling-loop cdc_read_data consumer (v3)
 RX2HOOK_NATIVE = bytes.fromhex("01174221")  # r1 = r0.b0 (u); r2 = 1
 RX2HOOK_RESUME = 0x01E717D8                  # 04 8c  goto 24
-RX2HOOK_NEW = encode_goto32(RX2HOOK_VA, CONSOLE_CAVE_VA + 0x34)
-assert len(RX2HOOK_NEW) == 4 and RX2HOOK_NEW == bytes.fromhex("c1eabfaf")
+RX2HOOK_NEW = encode_goto32(RX2HOOK_VA, CONSOLE_CAVE_VA + 0x16)
+assert len(RX2HOOK_NEW) == 4 and RX2HOOK_NEW == bytes.fromhex("c1eab0af")
 RX2HOOK_NORDUMP = encode_goto32(RX2HOOK_VA, NORDUMP_CAVE_VA)  # ch. 44 v11
 assert len(RX2HOOK_NORDUMP) == 4
 
@@ -3907,23 +3902,14 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
     patches["jkhook"] = {
         "desc": "classifier routing-byte store 0x01E7EC98 --jabra-keep "
                 "JK-18 arm/success hook (jkc)" if jabra_keep else
-                "classifier routing-byte store 0x01E7EC98 --serial-console "
-                "name-capture hook (name_entry)" if serial_console else
                 "classifier routing-byte store 0x01E7EC98 (stock)",
         "va": JK_HOOK_VA,
-        "new": (JK_HOOK if jabra_keep else
-                NAMEHOOK_NEW if serial_console else JK_CLS_STORE),
-        "states": {"stock": JK_CLS_STORE, "jabrakeep": JK_HOOK,
-                   "serialconsole": NAMEHOOK_NEW},
+        "new": JK_HOOK if jabra_keep else JK_CLS_STORE,
+        "states": {"stock": JK_CLS_STORE, "jabrakeep": JK_HOOK},
         "labels": {"stock": "stock: b[r5+212] = r1 (classifier store)",
                    "jabrakeep": "ch. 39 --jabra-keep JK-18 classifier "
-                                "hook (jkc: store replica + arm + SPP-open)",
-                   "serialconsole": "ch. 45 --serial-console name-capture "
-                                    "hook (goto32 name_entry @0x01EA7738; "
-                                    "captures remote name+addr to 0x1C000, "
-                                    "replays the store, resume 0x01E7EC9C)"},
-        "target": ("jabrakeep" if jabra_keep else
-                   "serialconsole" if serial_console else "stock"),
+                                "hook (jkc: store replica + arm + SPP-open)"},
+        "target": "jabrakeep" if jabra_keep else "stock",
         "ctx_va": JK_HOOK_VA,
         "ctx_base": JK_CLS_STORE,
         "ctx_variant": _ctx_variant_fn(JK_HOOK_VA, JK_HOOK_VA,
@@ -4982,8 +4968,8 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
         "ch. 27/30/37 legacy cave payload occupies this window "
         "(mutually exclusive)")
 
-    # ---- ch. 45 --serial-console (findings/45): the 293 B console cave owns
-    # the whole 0x01EA7722..0x01EA7847 window.  Teach every sibling site whose
+    # ---- ch. 45 --serial-console (findings/45): the console cave (207 B v4) sits
+    # in the reserved 0x01EA7722..0x01EA7847 window (teach width 293).  Teach every sibling site whose
     # context window INTERSECTS it (mirror of the ch. 43/44 teach loops, the
     # SS39.19/SS39.23 lesson), then define the console's own sites.  Runs LAST
     # so all sibling states above are already complete.
@@ -5024,7 +5010,7 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
         b[o:o + len(seg)] = seg
         return bytes(b)
 
-    _cs_states = {"native": b"\x00" * 293, "serialconsole": CONSOLE_CAVE_BYTES}
+    _cs_states = {"native": b"\x00" * 293, "serialconsole": CONSOLE_CAVE_BYTES.ljust(293, b"\x00")}
     _cs_labels = {"native": "erased (all zero)",
                   "serialconsole": "ch. 45 console cave (compiled C, ch. 37 "
                                    "toolchain) @0x01EA7722"}
@@ -5104,11 +5090,12 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
         _cs_labels[_sn] = ("ch. 30 R-series %s cave occupies this window "
                            "(mutually exclusive)" % _sn)
     patches["concave"] = {
-        "desc": "console cave @0x%08X: ch. 45 USB CDC debug console (293 B "
-                "compiled C, binary frames r/n/t, findings/45)"
+        "desc": "console cave @0x%08X: ch. 45 USB CDC debug console (207 B "
+                "compiled C, binary frames r/w/t, findings/45)"
                 % CONSOLE_CAVE_VA,
         "va": CONSOLE_CAVE_VA,
-        "new": CONSOLE_CAVE_BYTES if serial_console else b"\x00" * 293,
+        "new": (CONSOLE_CAVE_BYTES.ljust(293, b"\x00") if serial_console
+                else b"\x00" * 293),
         "states": _cs_states,
         "labels": _cs_labels,
         "target": "serialconsole" if serial_console else "native",
@@ -5143,7 +5130,7 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
         "states": {"native": RX2HOOK_NATIVE, "serialconsole": RX2HOOK_NEW,
                    "nordump_stream": RX2HOOK_NORDUMP},
         "labels": {"native": "r1 = r0.b0 (u); r2 = 1 (source tag)",
-                   "serialconsole": "goto32 console rx2_entry @0x01EA7756 "
+                   "serialconsole": "goto32 console rx2_entry @0x01EA7738 "
                                     "(stub replays both, resume 0x01E717D8)",
                    "nordump_stream": "goto32 v11 nordump emitter @0x01EA779E "
                                      "(replays both, resume 0x01E717D8)"},
@@ -6072,24 +6059,24 @@ def main():
         "--serial-console",
         dest="serial_console",
         action="store_true",
-        help="USB CDC DEBUG CONSOLE v3 (ch. 45, UNTESTED): full-duplex peek/"
+        help="USB CDC DEBUG CONSOLE v4 (ch. 45, UNTESTED): full-duplex peek/"
         "poke console over /dev/ttyACM0 (merges findings/43 SS43.13 ideas "
         "1+3). Binary frames on the wire (little-endian; chunks starting "
         "0x5A stay hands-off for the stock protocol): 'r'+addr4+len4 -> "
-        "reply raw bytes (1..0x400, RAM/XIP); 't' -> \"OK\\n\" liveness "
-        "test; 'n' -> 44 B BT-name capture block (name[32] NUL | BD_ADDR[6] "
-        "| pad | mode @+41, RAM 0x1C000); other -> \"E\\n\". RX taps: "
-        "scanner FUN_01e5c0ac @0x01E5C0C6 AND polling-loop task FUN_01e71734 "
-        "@0x01E717D4 after cdc_read_data 0x01E5BC4A (v2 lesson: normal mode "
-        "reads ONLY through the polling loop - hook A alone never fires); "
-        "name capture = classifier store 0x01E7EC98 (name-result events are "
-        "transient - the hook captures them). TX = direct blocking "
+        "reply raw bytes (1..0x400, RAM/XIP); 'w'+addr4+len4+data -> RAM "
+        "write (len 1..55, addr<0x01E00000) -> \"OK\\n\"; 't' -> \"OK\\n\" "
+        "liveness test; other -> \"E\\n\". RX taps: scanner FUN_01e5c0ac "
+        "@0x01E5C0C6 AND polling-loop task FUN_01e71734 @0x01E717D4 after "
+        "cdc_read_data 0x01E5BC4A (v2 lesson: normal mode reads ONLY through "
+        "the polling loop - hook A alone never fires). TX = direct blocking "
         "cdc_write_data 0x01E5BEF2 from the polling-task context (SS43.9 "
-        "blocking-safe; bench gate T0). 293 B compiled-C cave "
-        "@0x01EA7722 (work/ch45/, ch. 37 toolchain); 'w' RAM-write dropped "
-        "in v3 for the cave budget. Use the text front-end "
-        "work/ch45_console.py (`read 1c000 44`, `name`, `test`). Mutually "
-        "exclusive with every other cave-window option.",
+        "blocking-safe; bench gate T0). 207 B compiled-C cave "
+        "@0x01EA7722 (work/ch45/, ch. 37 toolchain); v4 (2026-12-10) DROPS "
+        "the 'n' BT-name capture + its classifier hook 0x01E7EC98 (~124 B) "
+        "to bring the 'w' RAM-write frame back - names stay available offline "
+        "from the NOR-dump BT cache @0x800000. Use the text front-end "
+        "work/ch45_console.py (`read 1c000 44`, `write 1c030 deadbeef`, "
+        "`test`). Mutually exclusive with every other cave-window option.",
     )
 
     ap.add_argument(
@@ -6439,8 +6426,8 @@ def main():
                                 or args.redial_bind2
                                 or args.redial_appswap):
         raise SystemExit(
-            "--serial-console's cave (0x01EA7722..0x01EA7838), its RX taps "
-            "(0x01E5C0C6/0x01E717D4) and classifier hook 0x01E7EC98 overlap "
+            "--serial-console's cave (0x01EA7722..0x01EA77F1), its RX taps "
+            "(0x01E5C0C6/0x01E717D4) overlap "
             "the hello/nor-dump/gate/R1/R3-R8/bind-c/led-probe/jabra-keep "
             "windows; they cannot be combined."
         )
@@ -6595,7 +6582,7 @@ def main():
     if args.nor_dump:
         wanted += ["nordumpcave", "rx2hook"]
     if args.serial_console:
-        wanted += ["concave", "rxhook", "rx2hook", "jkhook"]
+        wanted += ["concave", "rxhook", "rx2hook"]
     if args.bind_c:
         wanted += ["bindchook", "bindccave", "bindcdial", "inchfpbail"]
     if args.jabra_keep:
