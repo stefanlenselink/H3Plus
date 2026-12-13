@@ -1290,6 +1290,26 @@ assert (NORDUMP_SERIAL2_CAVE_BYTES[:0x52] == SERIAL2_CAVE_BYTES[:0x52]
 # 0x01E5BEF2 (gated by handle + bmTransceiver b[0x1AF88]&0x12 -> silent no-op
 # when the host port is closed; SS43.9 lists the usb task as blocking-safe).
 # UNTESTED on hardware (findings/45); bench gate T0 = frame reply <= 1 s.
+# ---- ch. 47 --btlog TBH ring logger (findings/47) --------------------------
+# 58 B stub pair in the freed BT-PTT2 bottom region (pfcave site, state
+# "btlog"): ltbh @0x01EA76DE hooks the connect-complete routing-byte load
+# 0x01E61270 (call-with-link 4 B) and appends [tag 0x02][routing byte]
+# records to the RAM ring 0x1C100..0x1C177 (60 x 2 B slots, stride 2,
+# u8 pointer cell @0x1C178 = ring offset; alignment self-heal on odd
+# garbage; byte-truncation wrap). Read out via --serial-console
+# (r 0x1C100 0x100 + r 0x1C178 1). Built + jl_sim 4/4 + oracle-clean
+# (findings/47 SS47.5); UNTESTED on hardware. lapp clobbers r0-r4 only.
+LOGGER_CAVE_BYTES = bytes.fromhex(
+        "d9e8fe037434651d58404122c3fff876ea01c300"
+        "5840d5e8fe03c3ff00c1010050ee384754e80100"
+        "4420321da940a84141224c1c52ee38478000"
+)
+TBHLOG_VA = 0x01E61270
+TBHLOG_STOCK = bytes.fromhex("50ee640d")          # r0 = b[r6+0xD4]
+TBHLOG_NEW = encode_call(TBHLOG_VA, CAVE_VA)      # call w/ link -> ltbh
+assert len(LOGGER_CAVE_BYTES) == 58
+assert len(TBHLOG_NEW) == 4
+
 CONSOLE_CAVE_VA = 0x01EA7722
 CONSOLE_CAVE_BYTES = bytes.fromhex(
         "0516411680ea17005016dce90010c3ffcac0e501d3000816511680ea0c00"
@@ -3112,7 +3132,7 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
                   redial_current=False, redial_bind2=False,
                   redial_appswap=False, led_probe=False, bind_c=False,
                   jabra_keep=False, serial_hello=False, nor_dump=False,
-           serial_console=False):
+           serial_console=False, btlog=False):
     """Return the patch table, with the `duplex` patch's target selected by
     `duplex_mode` (see DUPLEX_LABELS) and the `pflabels` multi-patch built
     for the (--PTT2, --OD-PTT) action pair (see PF_COMBO_PATCHES). The
@@ -4433,21 +4453,68 @@ def build_patches(duplex_mode=4, ptt2_action="PTT2", odptt_action="OD-PTT",
     cave_new = _cave_images()
     cave_new_lp = _cave_images(led_probe=True)
     cave_new_sh = _cave_images(serial_hello=True)
+    patches["tbhlog"] = {
+        "desc": "connect-complete routing-byte load 0x%08X: ch. 47 "
+                "--btlog ring-logger hook" % TBHLOG_VA,
+        "va": TBHLOG_VA,
+        "new": TBHLOG_NEW if btlog else TBHLOG_STOCK,
+        "states": {"stock": TBHLOG_STOCK, "btlog": TBHLOG_NEW},
+        "labels": {
+            "stock": "stock: r0 = b[r6+0xD4] (routing byte)",
+            "btlog": "ch. 47 --btlog call -> ltbh stub @0x01EA76DE",
+        },
+        "target": "btlog" if btlog else "stock",
+        "ctx_va": TBHLOG_VA,
+        "ctx_base": TBHLOG_STOCK,
+        "ctx_variant": _ctx_variant_fn(TBHLOG_VA, TBHLOG_VA, TBHLOG_STOCK),
+    }
+    # Recognition only (static): the 0x01E61270 tbh site is SHARED by the
+    # R3-R8/bind-c/JK hook options (same VA, mutually exclusive). Mirror
+    # every sibling hook variant into tbhlog AND teach every sibling the
+    # btlog payload - same lesson as SS39.19/SS39.23/SS39.52: sites sharing
+    # the tbh site must mirror sibling states or --show/idempotency break.
+    for _tbn, _tbq in patches.items():
+        if _tbn == "tbhlog" or _tbq.get("kind") == "multi":
+            continue
+        if _tbq.get("ctx_va") != TBHLOG_VA:
+            continue
+        for _st, _sb in _tbq["states"].items():
+            if _st == "stock":
+                continue
+            patches["tbhlog"]["states"].setdefault(
+                _st, _sb[:len(TBHLOG_STOCK)])
+            patches["tbhlog"]["labels"].setdefault(
+                _st, "recognition only: %s hook variant at this site "
+                     "(mutually exclusive)" % _tbn)
+    for _tbn, _tbq in patches.items():
+        if _tbn == "tbhlog" or _tbq.get("kind") == "multi":
+            continue
+        if _tbq.get("ctx_va") != TBHLOG_VA:
+            continue
+        _tbq["states"].setdefault("btlog", TBHLOG_NEW)
+        _tbq["labels"].setdefault(
+            "btlog", "ch. 47 --btlog hook at this site (mutually exclusive)")
     patches["pfcave"] = {
         "desc": "code cave @0x%08X: BT-PTT2 TX handler + press/release helpers"
                 % CAVE_VA,
         "va": CAVE_VA,
-        "new": (cave_new_lp if led_probe else cave_new),
+        "new": (LOGGER_CAVE_BYTES + b"\x00" * (CAVE_LEN
+                - len(LOGGER_CAVE_BYTES)) if btlog else
+                (cave_new_lp if led_probe else cave_new)),
         "states": {"native": b"\x00" * CAVE_LEN, "bt2": cave_new,
-                   "bt2lp": cave_new_lp, "bt2sh": cave_new_sh},
+                   "bt2lp": cave_new_lp, "bt2sh": cave_new_sh,
+                   "btlog": LOGGER_CAVE_BYTES
+                            + b"\x00" * (CAVE_LEN - len(LOGGER_CAVE_BYTES))},
         "labels": {
             "native": "erased (all zero)",
             "bt2": "BT-PTT2 helper code",
             "bt2lp": "BT-PTT2 helper code + LED-probe tail redirect",
             "bt2sh": "BT-PTT2 helper code + serial-hello v1 tail redirect "
                      "(legacy: ch. 43 v2 uses the default handler)",
+            "btlog": "ch. 47 --btlog ring-logger stubs (ltbh + lapp, "
+                     "58 B; findings/47)",
         },
-        "target": ("bt2lp" if led_probe else "bt2"),
+        "target": ("btlog" if btlog else ("bt2lp" if led_probe else "bt2")),
         "ctx_va": CAVE_VA,
         "ctx_base": b"\x00" * CAVE_LEN,
         "ctx_variant": _ctx_variant_fn(CAVE_VA, CAVE_VA, b"\x00" * CAVE_LEN),
@@ -6056,6 +6123,19 @@ def main():
     )
 
     ap.add_argument(
+        "--btlog",
+        dest="btlog",
+        action="store_true",
+        help="BT EVENT RING LOGGER (ch. 47, UNTESTED): hooks the "
+             "connect-complete routing-byte load 0x01E61270 (4 B call -> "
+             "ltbh stub @0x01EA76DE in the freed BT-PTT2 bottom region) and "
+             "appends [tag 0x02][routing byte] records to the RAM ring "
+             "0x1C100..0x1C177 (60 x 2 B slots, u8 pointer @0x1C178) on "
+             "every BT connect-complete event. REQUIRES --serial-console to "
+             "read the ring (r 0x1C100 0x100). Refuses the BT-PTT2 action "
+             "(pfcave state collision). Observation only - no engine.",
+    )
+    ap.add_argument(
         "--serial-console",
         dest="serial_console",
         action="store_true",
@@ -6432,6 +6512,20 @@ def main():
             "windows; they cannot be combined."
         )
 
+    if args.btlog:
+        if not args.serial_console:
+            raise SystemExit(
+                "--btlog requires --serial-console: the ring logger's only "
+                "readout is the console r-command (ring @0x1C100, pointer "
+                "@0x1C178)."
+            )
+        if "BT-PTT2" in (ptt_action, a7, a8):
+            raise SystemExit(
+                "--btlog refuses the BT-PTT2 action: its press/release "
+                "handler occupies the same bottom cave region (0x01EA76DE, "
+                "pfcave bt2 state) as the logger stubs."
+            )
+
     PATCHES = build_patches(args.bluetooth_mode, a7, a8, args.conn_num,
                             args.no_kick, args.force_page_scan,
                             args.force_role_keep, args.no_disconnect_13,
@@ -6448,7 +6542,7 @@ def main():
                             args.redial_appswap, args.led_probe,
                             args.bind_c, args.jabra_keep,
                              args.serial_hello, args.nor_dump,
-                             args.serial_console)
+                             args.serial_console, args.btlog)
 
     raw, app, app_start = load_app(args.src)
     print("source: %s (%d bytes)" % (args.src, len(raw)))
@@ -6507,6 +6601,7 @@ def main():
         extra += " --nor-dump (res_nor dump on PTT, ch. 44)"
     if args.serial_console:
         extra += " --serial-console (USB CDC debug console, ch. 45)"
+        if args.btlog: extra += " --btlog (BT event ring logger, ch. 47)"
     if args.bind_c:
         extra += " --bind-c (compiled-C bind routine, ch. 37)"
     print("configuration: --bluetooth-mode %d --PTT=%s --PTT2=%s --OD-PTT=%s%s\n"
@@ -6583,6 +6678,8 @@ def main():
         wanted += ["nordumpcave", "rx2hook"]
     if args.serial_console:
         wanted += ["concave", "rxhook", "rx2hook"]
+    if args.btlog:
+        wanted += ["pfcave", "tbhlog"]
     if args.bind_c:
         wanted += ["bindchook", "bindccave", "bindcdial", "inchfpbail"]
     if args.jabra_keep:

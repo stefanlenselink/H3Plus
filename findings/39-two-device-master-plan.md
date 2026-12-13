@@ -3596,3 +3596,50 @@ dispatcher timer `0x01E223C6`; P2b = SPP-open keying; P4 = hijack-gone).
 entry actually fires its callback (blob-side servicing, §39.61). Verdict →
 §39.63. GOAL PASS = P1a y + P1b y + P2a y + P2b y + P2c y + P2d y + P2e y +
 P3b n.
+
+
+## §39.63 JK-19 FIELD-RAN 2026-12-11: GOAL FAIL #16 — 4th dead timer; timer-wake route ABANDONED; console-integrated redesign chosen
+
+**Card log:** `work/logs/ch39_jk19c_card_20261211_204927.txt` (radio on JK-19
+`949a8e57…`, P0 fresh pairings + VM-last=Jabra).
+
+**Observations.** P0 y. **P1a y** — Jabra landed natively (S1 parity held on the
+JK-19 base). **P1b n** — the button NEVER auto-dialed within ~60 s. **P1b2 n** —
+ZERO LED churn (no ~3 s blips) = the CREATE-created timer never fired. **P1c n** —
+no freeze / no reboot (the CREATE arm + classifier hook + store-first are FIELD-SAFE).
+P2/P3 skipped (gated on P1b). **P4 y** — menu-Connect of the Jabra connected the
+JABRA. **E5 0/4** boots.
+
+**Verdict: the 4th timer mechanism is dead.** JK-13 (TMRADD, cb never bound),
+JK-17 (tbh-armed tick), JK-18 (classifier-armed tick), JK-19 (CREATE-direct
+`0x01E248EC(0, jkt, 3000, 1)`) — none produced a single visible tick. Per the
+card's own pre-registered gate: **the created timer entry is NOT serviced by the
+OS → the timer-wake route is ABANDONED for good.** The wake must come from a
+different mechanism (vendor-alive periodic site, or the proven manual
+menu-Connect churn).
+
+**★ New ambiguity the LED-only card cannot settle.** P4 y has two readings:
+(a) the classifier arm NEVER FIRED (mailbox `0x1A5F1` empty → menu-Connect was
+stock); or (b) the arm FIRED and the fold dialed the button, but the button was
+OFF → page timeout → the Jabra was unaffected → the user saw "Jabra connected"
+and answered y. Reading (b) is quite plausible (the JK-16/17/18 hijack showed
+exactly this page-timeout behaviour with the button off). Direct RAM reads —
+mailbox `0x1A5F1`, state `0x1C010`, tick counter `0x1C028`, conn records
+`0x1A5CA`/`0x1A5E6`, SPP cb `0x1A740` — settle it in seconds. That is precisely
+what the ch. 45 console makes possible.
+
+**Decision (user, 2026-12-11): console-integrated experiment redesign.** Bake the
+ch. 45 `--serial-console` (PC↔radio RAM read/write) + ch. 43.9-style event
+logging into the experiment firmware so every future JK iteration is observed
+directly instead of guessed from LEDs. Space plan per ch. 46: the BT-PTT2 handler
+(ch. 23, our code) is DROPPED for the experiment window → frees 68 B
+`0x01EA76DE..0x01EA7722` (§46.7 option 1); minimum feature set = the BT-PTT
+button option (radio operation + headset TX testing); reuse of the display-image
+buffer top (`0x01EA77A0+`, §46.2/§46.7 option 4) is USER-APPROVED for the
+experiment window ("the only thing that can happen is a distorted image … which
+is fine during testing"). JK-19 + ch. 45 console + ch. 44 emitter all collide in
+the same window (patcher exclusion `tools/patch_h3plus_firmware_bluetooth.py:6417`)
+— the redesign resolves this with a space plan instead of mutual exclusion.
+
+**Radio state:** holds JK-19 `949a8e57…` (field-safe but goal-failed; armed-
+mailbox hijack hazard while armed = not a daily driver). Daily driver = S1.

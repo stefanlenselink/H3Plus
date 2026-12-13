@@ -798,3 +798,48 @@ byte-for-byte.
 * **Internal-flash artifacts** (`cfg_tool.bin`, `config.dat`, `eq_cfg_hw.bin`,
   `md5.bin`) are **app-image offsets, not external-NOR data** — confirmed absent from
   this dump (they live in the internal 1 MiB chip's JLFS resource chain, §40.2).
+
+
+### §40.14.7 REGION 4 DECODED 2026-12-12 — the BT name cache has exact structure + SURVIVES reflashes
+
+Byte-exact re-read of `work/ch44_nor_cap11_2.bin` (file offset = NOR addr + 23 B header).
+Corrects two §40.14.3 regex-merge artifacts and adds the record layout + the persistence
+insight.
+
+**Own-identity slots (256 B each):** `HW101` @`0x800000` (radio hardware id) and `TIDE3`
+@`0x800100` (product id, TIDRadio E3) — 5-byte ASCII + `0xFF` fill, NO BD_ADDR.
+`[0x800200,0x801000)` all-`0xFF`.
+
+**Device records @`0x801000`, fixed 50 B (0x32) stride, exactly 3 records.** Layout per
+record: `[byte0 = class flag][byte1 = name length][name (len bytes, NO NUL)][BD_ADDR 6 B
+LITTLE-ENDIAN LSB-first][zero-pad to 0x32]`:
+
+| Rec | @ | flag | len | name | BD_ADDR (stored → resolved) |
+|---|---|---|---|---|---|
+| 1 | `0x801000` | `0x03` (headset/HFP) | 15 | `Jabra Evolve 65` | `34 73 e2 4b 5c 74` → **74:5C:4B:E2:73:34** |
+| 2 | `0x801032` | `0x00` (accessory/SPP) | 15 | `TID-PTT0cd28a-B` | `4f 12 fb e7 e5 6f` → **6F:E5:E7:FB:12:4F = THE BUTTON ✓** |
+| 3 | `0x801064` | `0x00` | 10 | `TID-PTT-PC` | `a6 e3 55 80 de 90` → **90:DE:80:55:E3:A6** |
+
+- `len` = EXACT name length (Rec2/Rec3: name immediately followed by BD_ADDR, no padding).
+  Rec1's device-reported name (`Jabra Evolve 654s`, 17 chars) is **truncated to the 15 B
+  field**; the §40.14.3 strings `Jabra Evolve 654s` / `TID-PTT0cd28a-BO` were regex runs
+  merging the name + the first 1–2 BD_ADDR bytes that happen to be printable (`4s` =
+  `34 73`; `O` = `4f`). Endianness proven via Rec2 (stored = reverse of the known button
+  address) — and the button address matches ch.38/39's `6F:E5:E7:FB:12:4F` exactly ⇒ the
+  cache is live/current.
+- `wndkp` ×3 @`0x802015/0x80202b/0x802041` (stride 0x16) + the `0x805000`/`0x808000`
+  islands: separate filler/record scheme, NOT device names (unchanged from §40.14.3).
+
+★ **Persistence insight (the operational finding):** the external NOR is **not touched by
+internal-flash reflashes** ⇒ this cache SURVIVES every S1/JK/v44/v45/v45-console flash —
+unlike the internal VM bank (@`0xC9000` names+link keys, device bytes @`0xC8FE0`) which a
+full-chip restore destroys (the splice discipline, ARTIFACTS §4). The cache holds
+name+BD_ADDR ONLY — **no link keys**; the cryptographic bond stays in the VM. So device
+names/addresses persist across reflashes but pairing does NOT survive a full reflash.
+
+**Usefulness:** the radio persistently remembers the Jabra AND both TID-PTT identities
+(button + PC adapter) independent of our internal-flash work. Read-only — no firmware
+conflict. The ch.45 console CANNOT read external NOR (RAM/XIP only); inspection needs the
+ch.44 nor-dump route. **Follow-up (UNVERIFIED):** if firmware mirrors this cache into RAM
+at boot, the console could read the mirror to see remembered devices instantly — would
+need a static pass for the NOR-offset-`0x800000` reader + its RAM target.
