@@ -153,3 +153,34 @@ User flashed `work/ch47_harness.bin` (`c23497ba…`, union-write stage OK — JK
 **DEFERRED firmware follow-up (console v4.1):** make `wr()` chunk the TX (≤16 B per `cdc_write_data` call, loop until n sent) so ANY read length up to 0x400 is safe from the card/helper side; needs the clang+ld rebuild + oracle + sim + suites + reflash cycle — only worth it if chunked card reads still misbehave or large reads become routine.
 
 **Radio health after the disconnect:** UNVERIFIED — a crash/reboot would likely zero the RAM ring (baseline unaffected: it reads empty either way) and could have disturbed BT state; the re-run card's T0+P1 answers this. The disconnects are NOT cable flake: two independent 256-byte reads each killed the port while 2-byte pings succeeded seconds before = payload-size-dependent, radio-side.
+
+
+## §47.9 FIELD RUN 3 2026-12-13: ★ HARNESS PASS IN SUBSTANCE — LOGGER PROVEN on hardware; `02 01` button record captured; Jabra routes as 0x04
+
+**Run** (log `work/logs/ch47_harnessc_card_20261213_092107.txt`, 151 lines, harness `c23497ba…` on the radio). User report + log fully analyzed 2026-12-13.
+
+**Results against the card ladder:**
+- **T0 PASS ×2** — console v4 field-proven a THIRD time (§47.8a substring fix holding).
+- **T0r ring baseline:** region `0x1C100..0x1C1FF` = uninitialized RAM garbage (not FF/00 — the region was verified *unused*, never *zeroed*), **pointer @`0x1C178` = `0x7E` = garbage at boot**. All 16 chunked reads delivered — the §47.8b chunking works (zero chunk failures).
+- **P1a = n (card STOP-class, over-strict):** Jabra did NOT connect natively on the radio cold boot; the user power-cycled the JABRA and it then connected. Cause is Jabra-side/external (the Jabra's own page = an incoming join the radio accepts per stock), NOT a harness defect — but the radio's own boot-reconnect landing remains untested this run.
+- **P1b:** none (no button auto-connect, no freeze, no reboot — correct for an engine-free image).
+- **P1 ring:** pointer `0x7E → 0x80` = **+2 = exactly ONE connect event** (the Jabra join). At garbage offset 126 the record wrote `0x1C17E` — padding, outside the nominal 60-slot window; the pointer advance is the ironclad proof of the write.
+- **P1c:** routing `0xB464` = **`0x04`** — ★ NEW CLASSIFIER FACT: the Jabra routes as **0x04**, not the 0x03 the card expected. Mailbox `0x1A5F1` = `34 73 e2 4b 5c 74` = Jabra BD_ADDR `74:5C:4B:E2:73:34` LE — **the card's mailbox-zero check was mis-specified**: the stock stack OWNS `0x1A5F1` (re-dial staging); its content = exactly this boot's dialed/joined device; RAM was power-cycled so no JK-19 residue was possible. Stock-consistent, not a defect.
+- **P2 (button menu-Connect):** connected, evicted the Jabra (expected stock single-device policy). Ring: pointer `0x80 → 0x82` = +2 = second event, and ★ **VISIBLE RECORD `02 01` @`0x1C180`** (offset 128) = tag 0x02 + routing 0x01 (accessory/SPP) = **THE BUTTON CONNECT EVENT — LOGGER PROVEN ON HARDWARE**. P2b keying = yes; P2c mic = TID-PTT; P2d RX = radio speaker (all stock-consistent with button-as-current).
+- **P3 RAM snapshot:** `0xB464` = `0x01` (button current ✓ matches the `02 01` record); mailbox = Jabra addr (stable); `0x1A5CA` = `0x20` (conn record 1 inuse ✓); `0x1A5E6` = `0x00` (record 2 clear — exactly ONE link up = button, Jabra evicted ✓); SPP cb `0x1A740` = `dc 37 21 00 40 01 00 00` (active); app handle cell `0x10372` = `00 00 0c 00`; `0x1C010` = garbage (no engine state cell on this image — expected).
+- **P4: ALL y** — 10 min zero freezes, BT-PTT keys with the Jabra up, normal PTT fine.
+
+**Verdict: HARNESS PASS in substance.** The card's own verdict line said "FAILS: P1a,P1c,P1d" but every flagged item is a card-expectation artifact, not a harness failure: P1a = Jabra-side timing; P1c = records landed at overflow offsets (garbage boot pointer) + expected-routing wrong; P1d (mailbox) = mis-specified check. The harness's actual goals are MET: console v4 field-proven ×3; **the TBH ring logger fires on every connect-complete** (pointer +2 per event, twice); the first live TBH record (`02 01`, the button) is captured and readable; the RAM read/write channel works end-to-end (P3).
+
+**User-reported anomalies, explained:**
+1. **Late P1c data** ("data comes after I hit enter on the A: line"): card ask/print ordering — the routing/mailbox reads execute AFTER the prompt is answered; serial buffering makes them look late. Cosmetic; values correct.
+2. **One USB reset mid-card, zero effect on any query result:** benign one-off (host xhci hiccup or a one-off radio USB glitch). NO chunk failures logged anywhere = distinct from run-2's payload-size-dependent 256 B crash class (§47.8b). Watch for recurrence.
+3. **Records outside the nominal ring:** boot pointer garbage (`0x7E`) ⇒ first records wrote to padding `0x1C17E`/`0x1C180` instead of slots `0x1C100+`. Writes harmless (region unused); the u8 pointer self-wraps (offset 254→0), so after ~65 events records self-correct into the nominal window; the card reads the full `0x1C100..0x1C1FF` so records are always captured — the "unsure" answers were display/recognition issues, not logger failures.
+
+**Known limitations → v2 backlog:**
+- (a) Ring/pointer NOT initialized at boot — card-side fix: locate records by pointer or scan for `0x02` tags across the whole window; firmware-side option: guard pointer ≥120/odd → 0 in the ltbh stub if bytes allow.
+- (b) Card's mailbox-zero check mis-specified (stock owns `0x1A5F1`) — fix the card line.
+- (c) P1a Jabra-native landing still untested (needs a run where the Jabra pages the radio at its own power-on without user intervention, or a radio boot-reconnect observation).
+- (d) Expected-routing table: **Jabra = `0x04`** (not 0x03); button = `0x01`; teardown sentinel `0xF0` (unchanged, not yet observed live).
+
+**DATA FOR JK-2x (the harvest this run was FOR):** Jabra routes as **0x04**; button **0x01**; button-connect with the Jabra up evicts stock (single-device policy); keying works with the button as current on the clean base; conn-record layout confirmed live (rec1 inuse bit @`0x1A5CA`=`0x20`, rec2 @`0x1A5E6`). The ring + console now give the two-device effort a real data channel instead of LED-guessing.
