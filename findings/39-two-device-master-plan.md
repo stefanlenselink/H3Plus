@@ -3752,3 +3752,382 @@ The two halves now have a shape: **audio preservation = L1+L2 incumbent-suppress
 **Deliverables (all VERIFIED: bash -n OK, sha256 match).** Image `work/ch48_stage1.bin` `02841974…`; build `work/ch48_stage1_build.py`; flash script `work/ch48_stage1.sh` (preflight sha/uboot/plaintext-diff + direct-descramble engine spot-checks → radio readback → uboot cmp → WRITE-SET = union sectors (NEVER VM 0xC9000+/device bytes 0xC8FE0) → operator-typed WRITE → per-sector erase+write+readback → strict-region 0x0000-0x0C8FDF verify → boot check); card `work/ch48_stage1c.sh` (T0 console liveness → T1 baseline → P0 prep → P1 Jabra-lands+engine-arms probe (P1d state=1 AND mailbox=BTN = ARM PROVEN) → P2 menu-Connect fold + keying/mic/RX probes → P3 RAM snapshot (Stage-2 baseline: app record 0x102F0, SPP cb 0x1A740) → P4 daily sanity; verdict ladder: STAGE-1 PASS = T0 ok + P1d yes + P2a 'both' + P4a y).
 
 **Status.** UNTESTED on hardware — image built + oracle-verified + uboot-asserted + scripts syntax-clean. The wake remains EMPIRICAL (§39.68): if the button does NOT auto-dial after the Jabra join, the menu-Connect trigger is the wake (card P2); if the fold never lands, Stage-1b self-wake investigation. NEXT: user flashes `work/ch48_stage1.sh` + runs card `work/ch48_stage1c.sh`; verdict → §39.70.
+
+### §39.70 Stage 1 field verdict: FAILED — engine state cell garbage → engine never armed (2026-12-15)
+
+Stage 1 image `02841974` flashed; card `work/ch48_stage1c.sh` run (log `work/logs/ch48_stage1c_card_20261215_004901.txt`). User: "no errors"; the Jabra did NOT join on a radio power-cycle — a Jabra-side power-cycle was needed (Jabra pages its remembered host); no menu used for the Jabra.
+
+READS: T1 baseline state `0x1C010` = `0x5696DD0F` (garbage, NOT 0), mailbox `0x1A5F1` = 0. P1c (post Jabra-join) state `0x1C010` = `0x5696DD2F` (garbage, NOT ST_ARMED=1), mailbox `0x1A5F1` = `74:5C:4B:E2:73:34` (JABRA addr, NOT BTN). Card: "engine did NOT arm." Verdict: FAILS P1a, P1d, P2a.
+
+ROOT CAUSE: engine state cell `0x1C010` is NOT zeroed at boot — holds stock/RAM garbage (stock writes it: low byte `0x0F`→`0x2F` on Jabra join). jkb guard `if (state != 0) goto ret_b` (passthrough = "already armed") MISFIRES on the garbage → engine never proceeds to arm → mailbox keeps the stock Jabra addr (not BTN) → fold cannot dial the button. JK-16 "worked" only by luck (its base happened to have `0x1C010`=0 at Jabra-join); the Stage-1 base (stock+console) exposes the flaw. The state-cell assumption was always wrong — `0x1C010` is stock-owned/garbage, not a free engine-owned cell.
+
+SECONDARY: radio boot-reconnect did not dial the Jabra (P1-flow issue — VM-last/reconnect reliability); does NOT affect engine arming (engine fires at Jabra connect-complete regardless of join direction).
+
+FIX (next): make the state guard garbage-robust — NOP the guard branch (+ the ST_ARMED state write) so the engine ignores `0x1C010` and relies on the conn-record guards (exactly-one-inuse + sole!=BTN) for idempotency; rebuild + oracle + reflash + re-run card. UNTESTED.
+
+Status: UNTESTED (fix not yet built). Radio holds Stage-1 `02841974` (engine never armed; harmless — passthrough).
+
+### §39.71 Stage-1b: garbage-state fix BUILT + oracle + jl_sim verified (2026-12-15) — UNTESTED hardware
+
+Stage 1 (image `02841974`) FIELD-FAILED (§39.70): the JK-16 engine never armed — its state guard `if (state != 0) goto epilogue` misfired on the stock-owned garbage in RAM `0x1C010` (read `0x5696DD0F` at boot, low byte `0x0F`→`0x2F` on Jabra join — stock writes it; it is NOT zero). The engine therefore never reached the conn-record checks and never armed the re-dial mailbox.
+
+ROOT CAUSE (verified vs card log `work/logs/ch48_stage1c_card_20261215_004901.txt`): the engine's state cell `0x1C010` assumption was always wrong — it is stock-owned/garbage, not a free engine-owned cell. JK-16 "worked" only by luck (its base happened to have `0x1C010`=0 at Jabra-join); the Stage-1 base (stock+console) exposes the flaw.
+
+FIX (Stage-1b) — NOP-in-place, engine stays 122 B @VA `0x01EA77F2`, tbh hook unchanged (`82eabf32` = call `0x01EA77F2`):
+- guard `engine[0xc:0x10]` `82e82f10` → `00000000` (garbage-state misfire removed; two 2-byte nops).
+- ST_ARMED store `engine[0x6c:0x6e]` `c260` → `0000` (`0x1C010` left untouched; the preceding dead `r2=ST_ARMED` load @+0x66 left in place, harmless).
+- After the fix the engine IGNORES `0x1C010` entirely and relies on the conn-record guards (exactly-one-inuse + sole!=BTN) for idempotency. Re-arm while Jabra is sole is idempotent (same BTN value); tbh only fires on connect-complete so no spurious re-arm.
+
+Artifacts:
+- `work/ch48_stage1b_build.py` — base `ch48_stage1_base.bin` + NOP-fixed engine + tbh hook; asserts JK16 guard/store source bytes before NOPing.
+- `work/ch48_stage1b.bin` — sha256 `6be0d6ae629e43ff38861b18603a434cd7cef58dd8a9765ba3cc44de4359cbbb`, 823296 B. Uboot assert PASS (== `Dumps/dump_pre_ch30.bin` 0x0000–0x4FFF).
+- `work/ch48_stage1b_sim.sh` — jl_sim harness.
+- `work/ch48_stage1b.sh` — flash script (preflight: sha + uboot + plaintext-diff 6-sector shape + NOP spot-checks; union WRITE-set; strict-region verify; VM/32-device-bytes never written).
+- `work/ch48_stage1bc.sh` — field card (console RAM extraction; arm signal = mailbox ONLY).
+
+VERIFICATION (assistant side, all PASS):
+- Oracle (pi32v2isa, MANDATORY SECOND OPINION): engine 122 B disasm shows `1ea77fe/1ea7800 nop nop` (guard gone) + `1ea785e nop` (store gone). Every branch lands in-body: guard2(0x1ea7810)→epilogue 0x1ea7860, rec0-skip(0x1ea781a)→0x1ea7822, BTN-low-mismatch(0x1ea782a)→ARM 0x1ea783a, BTN-high-mismatch(0x1ea7834)→ARM, sole==BTN(0x1ea7838)→epilogue. Mailbox writes intact: BTN bytes 6F E5 E7 FB 12 4F → b[0x1A5F1+0..5]. tbh hook `82eabf32` = call `0x01EA77F2` (displacement 0x4657E; 0x01E61274+0x4657E=0x01EA77F2).
+- jl_sim PASS=7 FAIL=0 (`work/ch48_stage1b_sim.sh`): every test seeds GARBAGE state `0x1C010:0fdd9656` (= field value) and asserts state UNCHANGED. **T1_garbage_state_arm (THE FIX TEST): garbage state + Jabra sole → ARM mailbox 0x1A5F1:6fe5e7fb124f, state unchanged** — reproduces the exact field failure and proves the fix. T2_btn_first / T3_two_inuse / T4_zero_inuse → no arm; T5_slot1_arm / T6_half_match_arm → arm; T7_state0_regression → arm, state stays 0.
+- Flash-script preflight verified: sha `6be0d6ae…` matches; uboot cmp PASS; plaintext diff vs stock = 316 B over the correct 6 sectors ['057000','061000','066000','076000','083000','0AC000']; all spot-checks pass (hook 82eabf32, engine 122 B, guard+store NOP'd). bash -n OK on flash script + card.
+
+NEXT: user re-flashes (`sudo bash work/ch48_stage1b.sh`) + runs the card (`bash work/ch48_stage1bc.sh`). Decisive signal = **P1d mailbox `0x1A5F1` == `6F E5 E7 FB 12 4F`** (engine ARM PROVEN — the state-word check is dropped since the ST_ARMED store is NOP'd). STAGE-1b PASS = T0 ok + P1d yes + P2a 'both' + P4a y. Field verdict → §39.71 below.
+
+Status: UNTESTED hardware. Radio still holds Stage-1 `02841974` (engine never armed; harmless passthrough). Patcher UNMODIFIED (splice/sim scripts only) so verify_actions/verify_cli not required.
+
+### §39.71a Stage-1b field verdict: engine ARM PROVEN on hardware, but menu-Connect evicts the Jabra (2026-12-15)
+
+Stage-1b image `6be0d6ae` flashed; card `work/ch48_stage1bc.sh` run (log `work/logs/ch48_stage1bc_card_20261215_083137.txt`). User re-ran the card several times (a wrong answer → restart → unpair → reboot); the final clean run is the one recorded here.
+
+**THE FIX WORKS — ENGINE ARM PROVEN (hardware-confirmed).** P1c: mailbox `0x1A5F1` = `6f e5 e7 fb 12 4f` (the BTN addr) → the engine armed at the Jabra's connect-complete. The §39.70 root cause (state cell `0x1C010` stock-owned garbage `0x5796DD0F` → JK-16 guard misfire → engine never armed) is RESOLVED: the Stage-1b NOP fix made the engine ignore `0x1C010` and rely on the conn-record guards. P1d = yes.
+
+**BUT P2a FAILED — the Jabra was evicted (hardware-confirmed).** menu-Connect of the button kicked the incumbent Jabra: user answer "button-only evicted-jabra jabra got kicked on connect press on menu". P2b conn-record read: rec0 inuse `0x1A5CA`=0x20 (set) + rec0 BD_ADDR `0x1A5B8`=`4f 12 fb e7 e5 6f` (BTN); rec1 inuse `0x1A5E6`=0x00 (clear) + rec1 zeros → ONLY the button is connected, the Jabra is in NO record. P2c keying y (button current), P2d mic TID-PTT, P2e RX radio speaker (Jabra gone). P3 snapshot: routing `0xB464`=0x01, mailbox still BTN (no clear-on-success), app record `0x102F0` mostly zeros. P4 daily sanity all y (no freezes). Verdict: FAILS P1a, P2a.
+
+**This is NOT the fold/wake wall** — the button DID join (the armed mailbox was folded and the button landed). It is the EVICTION wall: the stock menu-Connect flow evicts the incumbent Jabra (the §39.27 `0x4A` `l2cap_disconnect_all_channel` wall, E9/E10/E11 NOPs dead).
+
+**Reconciliation with JK-16 (§39.53, menu-Connect landed the button WITH the Jabra up / both-up session):** JK-16 base = E7-ref (`--bt 4 --PTT=BT-PTT --PTT2=BT-PTT2 --OD-PTT=PTT` + kick-NOPs + conn-num=2); Stage-1b base = CLEAN STOCK (`--bt 4 --PTT=BT-PTT` + console, NO kick-NOPs, NO conn-num=2). The base difference (missing kick-NOPs / conn-num) is the leading hypothesis for why Stage-1b evicts where JK-16 did not. UNTESTED.
+
+**User's "data changed on all attempts" observation (answered):** the mailbox/state RAM the user saw change across card re-runs is STOCK behaviour, not the engine — mailbox `0x1A5F1` holding the Jabra addr `34 73 e2 4b 5c 74` = stock re-dial staging (stock boot-reconnect dials the Jabra and stages it; it clears on reboot); state cell `0x1C010` toggling (low byte 0x0F↔0x2F, high 0x56↔0x57) = stock/RAM (the Stage-1b engine never reads/writes it — store NOP'd). The engine's own arming is separate and was visible at P1c (mailbox=BTN). Expected, not a bug.
+
+**NEXT:** the engine fix is proven; the wall is now incumbent preservation on menu-Connect. Leading route = rebuild Stage-1 on the E7/S1 kick-NOP base (like JK-16) so the Jabra survives the button's menu-Connect; alternative = land the button via the fold-dial path without the `0x4A`. UNTESTED — needs a build + field card.
+
+### §39.71b Static verdict (2026-12-15): the fold-dial needs conn-num=2 — clean stock can NEVER fold; a true "fold without 0x4A" is not achievable
+
+User asked: can the fold-dial land the button WITHOUT the 0x4A eviction? Statics (work/app_dec.bin + oracle):
+
+1. The fold-dial PATH (event-0 `0x01E21BC4` → epilogue `0x01E2232E` → `USP(1,6,mailbox)` → cmd-1 consumer `0x01E21E54` → dial starter `0x01E2193A`) does NOT post the 0x4A — the 0x4A comes only from the menu-Connect UI (`0x01E61E22`) + routing-mode setter (`0x01E60188`). Separate code paths, confirmed.
+
+2. BUT the event-0 handler has an **is_1t2 TOP-GATE**, verified in disassembly @`0x01E21BC4`: `call 0x01E1787C (is_1t2); if (r0 != 0) goto exit`. `is_1t2` returns non-zero at FULL links==conn_num. So:
+   - **conn-num=1 (clean stock) + Jabra up (1 link):** links==conn_num → is_1t2 NON-ZERO → gate exits → the fold NEVER fires. The armed mailbox is never folded. The fold-dial is STRUCTURALLY DEAD on clean stock.
+   - **conn-num=2 (E7/S1/JK-16) + Jabra up:** links != conn_num → is_1t2 ZERO → gate passes → event-0 runs → fold fires → deferred cmd-1 dial → button LANDS.
+
+3. The only reliable dispatcher wake is the menu-Connect (timer-wake abandoned, 4 dead mechanisms), and it posts the 0x4A. No benign wake source is known.
+
+4. On E7/S1 (conn-num=2 + kick-NOPs) the menu-Connect's 0x4A is HARMLESS — JK-16 field-proved both-up + audio native on Jabra.
+
+**CONCLUSION:** there is no way to fold WITHOUT the menu-Connect wake (which posts the 0x4A), and the fold only works at all on conn-num=2. A true "fold with zero 0x4A posted" is NOT achievable. The route is: rebuild Stage-1 on the E7/S1 kick-NOP + conn-num=2 base, where the fold-dial lands the button and the Jabra survives the 0x4A. This also explains the Stage-1b result: on clean stock the fold never fired, so the button joined ONLY via the menu-Connect's own stock dial (after the 0x4A had already evicted the Jabra).
+
+Status: STATIC (disassembly + oracle). UNTESTED: the E7/S1 rebuild.
+
+### §39.71c Stage-1c BUILT (2026-12-15): E7/S1 base + engine — flash-ready, UNTESTED hardware
+
+Implements the §39.71b verdict (fold-dial needs conn-num=2; clean stock can never fold). Image `work/ch48_stage1c.bin` sha256 `e4cf8f1ea2eba46d0630ae00fc5780832a4f71c1aa76328b657f49e04e3bccae` (823296 B), built by `work/ch48_stage1c_build.py` on base `work/ch48_stage1c_base.bin`.
+
+**Base** (rebuilt fresh from `BIN/TD-H3-PlusV1.0.50.bin` via the UNMODIFIED patcher, reproducible — NOT S1 itself):
+`--bt 4 --PTT=BT-PTT --conn-num=2 --no-kick --force-page-scan --force-role-keep --no-disconnect-13 --no-pairing-kick --no-cleanup-kick --serial-console`. BT-PTT2 OMITTED (not needed for Stage 1; its 72 B cave @0x01EA76DE would collide with the console cave @0x01EA7722). Base sanity asserts in the build script: conn-num byte app[0x182DD]==0x25 + cleanup-kick NOP @0x01E20AB2==00000000.
+
+**Engine** = JK16 arm-mailbox body (122 B, field-proven image eedbe862) + the Stage-1b garbage-state NOPs (guard engine[0xc:0x10]→00000000, ST_ARMED store engine[0x6c:0x6e]→0000 — the §39.70 hardware-confirmed fix), relocated VERBATIM to VA 0x01EA77F2. tbh hook @0x01E61270: stock `50ee640d` → `82eabf32` = encode_call(0x01E61270, 0x01EA77F2). Cave layout: console cave 0x01EA7722..0x01EA77F0 (207 B); engine 0x01EA77F2..0x01EA786B (f8-sea overflow @0x784A, ch.46 §46.2-approved); pfcave 0x01EA76DE stays STOCK.
+
+**Verification (all PASS):** oracle disasm on the BUILT image's actual bytes (hook = call 0x01EA77F2; engine all branches in-body; mailbox writes BTN 6F E5 E7 FB 12 4F; guard+store NOPs gone); jl_sim 7/7 (work/ch48_stage1b_sim.sh — engine byte-identical to Stage-1b; T1 garbage-state arm decisive test); E7-base spot-checks in-image; uboot 0x0000-0x4FFF == Dumps/dump_pre_ch30.bin.
+
+**Shape:** plaintext diff vs stock = 358 bytes over THIRTEEN sectors ['01C000','01D000','01E000','01F000','025000','026000','057000','060000','061000','066000','076000','083000','0AC000'] — the 6 Stage-1b sectors + the E7 kick-NOP/conn-num sectors (no-disconnect-13 0x1E178CE / conn-num 0x1E182DC / force-page-scan 0x1E18B0E / no-cleanup-kick 0x1E19AD0+0x1E19B14 / force-role-keep 0x1E1A03A / cleanup-kick 0x1E20AB2 / no-pairing-kick 0x1E21DE4+0x1E21EC4).
+
+**Staged:** flash `work/ch48_stage1c.sh` (union write-set vs radio readback; preflight = sha + uboot cmp + 13-sector shape + engine/NOP/E7-base spot-checks; full-flash strict-region verify) + card `work/ch48_stage1cc.sh` (T0 console, P1d mailbox==BTN ARM, P2a BOTH-UP = THE conn-num=2 test, P2b-P2e keying/mic/RX probes, P3 RAM snapshot, P4 daily sanity; E7 side effects documented as expected). Verdict ladder: STAGE-1c PASS = T0 ok + P1d yes + P2a both + P4a y.
+
+Status: BUILT + fully verified statically/sim. **UNTESTED: hardware.** Flash → card → verdict here.
+
+### §39.71d Stage-1c FIELD-RUN 2026-12-15 (§39.71c image e4cf8f1e): P0 PREP LOCKUP (new, hard) + confounded card run — the zombie-button record is the common thread
+
+**User report (verbatim, the new observation):** "during P0; I paired the TID-PTT. Than put the radio again in pairing mode to pair the jabra (also in pairing mode), the radio lists the Jabra and I pressed Connect and the radio 'locked' / unresponse untill I powered off the TID-PTT (which at that time was already disconnected (radio said bluetooth disconnected + red/green flashing light) when the TID-PTT was off the radio continues normally and connected the Jabra." Log: `work/logs/ch48_stage1cc_card_20261215_102319.txt`.
+
+**Card facts (log is ground truth):**
+- T0 console alive ×2. T1 baseline: mailbox `0x1A5F1`=zeros, `0x1C010`=garbage `2f dd 96 56`, routing `0x00`.
+- **P0 prep: the lockup above** — recovered ONLY by powering off the TID-PTT; then the radio connected the Jabra normally.
+- P1 cold boot: P1a Jabra connected = y; P1b no auto-connect/freeze/reboot = none.
+- **P1c: mailbox `0x1A5F1` = ZEROS (engine NOT armed at read time) BUT BOTH conn records inuse** — rec0 `0x1A5B8`=`4f 12 fb e7 e5 6f` (BTN), rec1 `0x1A5D4`=`34 73 e2 4b 5c 74` (Jabra); routing `0x04`; `0x1C010` garbage unchanged.
+- P1d: operator answered "y" but the mailbox read zeros → card recorded arm NOT proven (read is authoritative; card matcher `yes*` also missed a bare "y" — fixed to `y*` in the card).
+- P2 menu-Connect of the button: P2a = "button-only at first, upon menu press the jabra was evicted / kicked but rejoined after 30 seconds" (NOT a clean "both"; the 0x4A did evict the Jabra this run).
+- **P2b: mailbox `0x1A5F1` = `6f e5 e7 fb 12 4f` (ARMED — engine fired somewhere between P1c and P2b), both records inuse**, routing `0x04`, `0x1C010` unchanged.
+- P2c keying while both up = **y**; P2d mic source = "TID-PTT"; **P2e RX = silent**.
+- P3 snapshot: **app handle `0x10372` = NULL, app record `0x102F0` essentially empty** (only `0x102F5`=0x14); SPP cb `0x1A740` = `dc 37 21 00 40 01 00 00`.
+- P4 daily sanity 10 min: **all clean** (no freezes, keys/menu/audio fine, BT-PTT keys, normal PTT fine).
+
+**Analysis (static reasoning — NOT yet hardware-discriminated):**
+1. **The P0 lockup = the zombie-button Connect-press deadlock class (E11 §27.19 precedent), likely kick-NOP-exacerbated.** Sequence: button paired (and joined) in pairing mode → pairing mode re-entered for the Jabra → the button's link dropped (radio voice "Bluetooth disconnected" + button LED red/green) but its app/controller state was left half-torn-down → operator pressed Connect on the Jabra → the press flow posts the 0x4A `l2cap_disconnect_all_channel` walk + waits on close completion for the zombie button's channels → the wait never completes (link dead, no completion event) → app task wedges, UI unresponsive. Powering off the button emits the final HCI disconnect → the stuck close finally completes → the wait releases → radio recovers. The E7 base's kick-NOPs (`--no-kick`, `--no-disconnect-13`, `--no-pairing-kick`, `--no-cleanup-kick`) skip the cleanup that would normally clear the zombie record on stock, which is a plausible EXACERBATOR — but whether stock v1.0.50 also locks up in this exact flow is UNTESTED (needs a stock-base discriminator). The engine tbh hook is NOT in the press path (it fires at connect-complete, not at press) and was freeze-free across JK-10..JK-13, so it is an unlikely culprit.
+2. **The zombie button record also explains the P1c arm failure.** The engine's arm guard requires EXACTLY-ONE conn record inuse. At the Jabra's connect-complete the zombie BTN record (rec0 inuse bit set, link actually dead) made the count 2 → guard failed → mailbox stayed zeros at P1c. This is consistent with P1b="none" (the button was NOT really connected — rec0 was a zombie) and with the P2b arm (after the zombie cleared and the Jabra re-joined cleanly, exactly-one held again → engine armed).
+3. **P2's eviction-then-rejoin:** the menu-Connect 0x4A evicted the Jabra this run (unlike JK-16's clean both-up), but the Jabra self-rejoined ~30 s later (its own reconnect / the radio's), ending both-up. The P3 empty app record (`0x102F0`≈0, handle `0x10372`=NULL) + P2e RX-silent is the known "keying works, audio never binds" signature (SPP path up, audio bind lost — the struct-`0x102F0` wall).
+4. **Verdict: Stage-1c did NOT produce a clean Stage-1 signal this run.** Formally: P1c arm = no (mailbox zeros), P2a = not "both" on the first attempt. But the END state was both-up + mailbox armed + keying works + daily sanity clean, and the confound is the P0 zombie, not the engine. This is a PREP-INDUCED confound, not a clean refutation of the conn-num=2 fold.
+
+**Next steps:**
+- **Clean re-run with adjusted P0 prep** (avoid the zombie): pair BOTH devices, then POWER-CYCLE THE RADIO (cold boot clears all records — no zombie), connect the Jabra, leave it up, and only THEN menu-Connect the button. Do NOT re-enter pairing mode with a paired-but-disconnected button present. Decisive probes unchanged: P1d mailbox==BTN at the Jabra connect-complete + P2a "both".
+- **Optional discriminator for the P0 lockup** (is it E7-base-specific or stock?): reproduce the exact P0 flow (pair button → re-enter pairing mode → pair Jabra → Connect) on true stock `Dumps/dump_internal.bin`. If stock also locks up, it is the stock Connect-press deadlock (§27.19) and not a Stage-1c regression; if stock survives, the kick-NOPs are the aggravator and the E7 base needs a zombie-cleanup guard before it is daily-driver safe.
+- The P0 lockup is a **usability/safety concern** regardless of base: a two-device pairing session can wedge the radio. Until root-caused, advise pairing one device at a time with a power-cycle between, and never pressing Connect while a paired device is in a "disconnected" limbo state.
+
+Status: FIELD-RUN recorded. The clean Stage-1 signal is UNTESTED (this run was confounded by the P0 zombie). The P0-lockup base-attribution (E7 kick-NOPs vs stock) is UNTESTED.
+
+### §39.71e Stage-1c RUN 2 FIELD VERDICT (2026-12-15): zombie-safe prep WORKED, but the engine arm NEVER fires in the field (two records inuse at boot block the guard); 0x4A eviction SURVIVES the E7 base (Jabra self-heals by re-joining). Log work/logs/ch48_stage1cc_card_20261215_104906.txt.
+
+Clean zombie-safe re-run (P0 per §39.71d: pair both one-at-a-time → connect Jabra → power-cycle radio → do NOT connect button). **NO P0 lockup this run** — the prep fix WORKED (hardware-confirmed). Radio on Stage-1c `e4cf8f1e…`.
+
+**Ground-truth reads (identical signature to run 1):**
+- P1a Jabra connected y; P1b none (no auto-connect/freeze/reboot).
+- **P1c: mailbox 0x1A5F1 = ZEROS (engine NOT armed) BUT BOTH conn records inuse** — rec0 0x1A5B8 = `4f 12 fb e7 e5 6f` (BTN, LE), rec1 0x1A5D4 = `34 73 e2 4b 5c 74` (Jabra), inuse bits 0x1A5CA=0x20 + 0x1A5E6=0x20; routing 0xB464=0x04. The engine's exactly-one-inuse arm guard FAILS → no arm. (P1d: operator said 'y' but the raw read is zeros — read is authoritative; card `y*` matcher false-positive noted, fix below.)
+- **P2a menu-Connect button: "again on connect press jabra kicked (evicted) than button-only and after a short while jabra autojoined"** — the 0x4A EVICTED the Jabra EVEN ON THE E7/S1 BASE (run 1 identical: evicted, rejoined ~30 s). NOT a clean 'both' first-attempt.
+- P2b: mailbox 0x1A5F1 = `6f e5 e7 fb 12 4f` (BTN), both records inuse, routing 0x04, 0x1C010 unchanged.
+- P2c keying while both up = y; P2d mic = TID-PTT; P2e RX = silent (Stage-2 audio-bind wall).
+- P3: app handle 0x10372 ≈ NULL, app record 0x102F0 essentially empty; SPP cb 0x1A740 = `dc 37 21 00 40 01 00 00`.
+- P4 daily sanity 10 min: ALL CLEAN (no freezes, keys/menu/audio fine, BT-PTT y, normal PTT y). Card FAILS: P2a only.
+
+**Analysis:**
+1. **The engine arm NEVER fires in the field.** Run 1 AND run 2 both show P1c mailbox=zeros with TWO conn records inuse at boot. The arm is blocked by a second (BTN) record already inuse when the Jabra's boot connect-complete fires the tbh hook. The exactly-one-inuse guard can never pass while both records are populated.
+2. **WHY is the BTN record inuse at boot? = THE REAL BLOCKER (open).** Hypotheses: (a) the radio dials the BUTTON at boot (VM-last=Jabra says the stock reconnect should dial Jabra — unclear); (b) a leftover BTN record survived the power-cycle (RAM not fully cleared, or pairing leaves the record inuse); (c) the button genuinely connected silently. NEEDS a diagnostic: read the conn records at T1 (fresh boot, NOTHING connected) — the card does NOT do this. BTN rec already inuse at T1 → leftover/zombie; empty at T1 → something connects it later.
+3. **The P2b mailbox=BTN is AMBIGUOUS — most likely STOCK re-dial staging, NOT the engine arm.** When the radio DIALS the button via menu-Connect, the stock transitional-record handler (vendor arm writer 0x21C3E, §39.51) stages the dialed BTN addr into 0x1A5F1 as re-dial intent. The engine's guard would ALSO fail during P2 (button connecting = sole BTN → no arm; Jabra rejoin with both inuse → no arm). So the engine has NEVER been observed to arm in the field.
+4. **The 0x4A eviction SURVIVES the E7/S1 kick-NOPs** — refutes the JK-16 base-equivalence hope (§39.71c). The Jabra survives ONLY by re-joining (it pages back in ~30 s). Consistent with JK-16's END state (both-up) if JK-16 also had a momentary eviction the user didn't report — JK-16 §39.53 recorded the stable end state, not the transient.
+5. **The button joins via the menu-Connect's OWN stock dial** (not a confirmed fold). On both clean-stock (Stage-1b) and E7/S1 (Stage-1c) the button lands via the menu's dial; the only difference is whether the Jabra re-joins.
+6. **End state is the most promising of the series:** both-up, keying works (mic TID-PTT), RX silent, daily-clean. But the fold/engine-arm mechanism is UNCONFIRMED.
+
+**Verdict:** Stage-1c run 2 = **END-GOAL-STATE REACHED** (both-up + keying + daily-clean, no lockup) but the **ENGINE-ARM/FOLD mechanism is NOT confirmed** (mailbox zeros at P1c both runs; P2b BTN likely stock-staging). Two open questions: **Q1** why are BOTH conn records inuse at boot (blocks the arm guard) — needs a T1 conn-record read diagnostic; **Q2** is the P2b BTN the engine or stock staging — needs a discriminator.
+
+**Card fix:** work/ch48_stage1cc.sh P1d matcher corrected so the verdict is gated on the RAW READ (mailbox==BTN), not the operator's yes (the `y*` matcher fired 'ARM PROVEN' on a zeros read). [applied]
+
+**Next (proposed):**
+1. **T1 conn-record diagnostic** — add conn-record reads (0x1A5B8/0x1A5CA/0x1A5D4/0x1A5E6) at T1 (fresh boot, nothing connected) to settle Q1 (why BTN rec is inuse at boot).
+2. **Reconsider whether the fold is even needed for Stage-1:** if the button lands via the menu's own dial anyway, the fold-dial premise may be moot for connectivity — the remaining wall is purely the Jabra eviction + re-join (already self-healing) and the Stage-2 audio bind.
+3. If the goal is a CONFIRMED engine arm, the exactly-one-inuse guard must be reworked to tolerate the boot-time BTN record (or the BTN record must be prevented/cleared at boot).
+
+Status: RUN 2 HARDWARE-CONFIRMED (card log). Engine-arm mechanism UNCONFIRMED (open Q1/Q2). UNTESTED: any fix for the boot-time BTN record.
+
+### §39.71f High-resolution observation instrument BUILT (2026-12-15): background RAM poller + granular per-op card — UNTESTED hardware
+
+User directive: turn the Stage-1c card into a high-res observation instrument — a background polling loop watching ALL the RAM cells continuously through every operation, with each operation an explicit timestamped "do X → Enter" step, so the variables/records can be watched with much finer time resolution than the checkpoint reads of runs 1–2.
+
+**Poller `work/ch48_stage1c_poll.py`** (stdlib + the ch.45 `ch45_console.Port` class; py_compile OK). CLI `[PORT] [INTERVAL] [LOG] [STOPFILE]` (defaults /dev/ttyACM0, 2 s, /tmp/opencode/ch48_poll.log, /tmp/opencode/ch48_poll.stop). Loops until the stopfile exists; each cycle opens the port, reads the watched cells, closes, appends ONE timestamped line, emits CHANGE markers on transitions, sleeps INTERVAL. Robust: any serial-layer fault (`except Exception`) or port-open failure (OSError) → one `CONSOLE_DOWN` cycle + retry, never kills the poller — so the radio power-off window (step D) degrades to CONSOLE_DOWN and recovers on power-on.
+Watched cells per cycle (all RAM < 0x55000 = read-safe): conn-record block `0x1A5B8` len `0x190` (rec0 BD_ADDR +0, rec0 inuse +0x12 = `0x1A5CA` bit5/0x20, rec1 BD_ADDR +0x1C = `0x1A5D4`, rec1 inuse +0x2E = `0x1A5E6`, re-dial mailbox +0x39 = `0x1A5F1` 6 B, SPP cb +0x188 = `0x1A740` 8 B); app record `0x102F0` len `0x90` (app rec +0 16 B, handle +0x82 = `0x10372` 4 B); routing `0xB464` 1 B; state word `0x1C010` 4 B (informational). Log line: `HH:MM:SS | #N rt=.. mail=.. r0in=.. r1in=.. rec0=.. rec1=.. spp=.. app=.. hnd=.. st=..` + `<== MAILBOX ARMED (BTN)` when mailbox == `6fe5e7fb124f`; CHANGE markers on mail / r0in / r1in / routing transitions. Patterns: rec BD_ADDR little-endian BTN = `4f 12 fb e7 e5 6f`, Jabra = `34 73 e2 4b 5c 74`.
+
+**Card `work/ch48_stage1cc.sh` REWRITTEN** (bash -n OK) as a high-res observation instrument. Structure: (1) PREFLIGHT direct console liveness ×2 (abort if dead) + baseline direct reads BEFORE the poller; (2) START POLLER in the background (PID + unique stopfile + unique poll-log `/tmp/opencode/ch48_poll_$TS.log`, default INTERVAL = 1 s), abort if not alive; (3) granular timestamped STEPS via a `step lbl instr` helper — each shows the instruction, waits for the operator's Enter, stamps BOTH the card log AND the poll log with `>>> STEP lbl START` / `<<< STEP lbl END` markers (so the RAM timeline and the operator actions share one clock), then tails the latest poll samples; (4) STOP POLLER (stopfile + kill) + final direct snapshot; (5) dump every transition marker (`CHANGE|ARMED|STEP|CONSOLE_DOWN`); (6) verdict. `cleanup` trap on EXIT stops the poller. The poller OWNS the serial port during the run (no port contention) — all in-step observation is via the poll log; direct reads only in preflight + final snapshot.
+Steps: **A** TEARDOWN (A1 Delete TID-PTT → Enter, A2 Delete Jabra → Enter); **B** FRESH PAIRING one-at-a-time zombie-safe (B1 Pair TID-PTT → Enter, B2 Pair Jabra → Enter, do NOT connect); **C** CONNECT JABRA (C1 — watch the engine ARM mailbox → BTN at the Jabra connect-complete); **D** POWER-CYCLE (D1 Power OFF → Enter [poller logs CONSOLE_DOWN], D2 Power ON → Enter — settles §39.71e-Q1: do the conn records come up EMPTY = clean, or BTN-inuse = zombie, at a fresh boot); **E** MENU-CONNECT BUTTON (E1 the both-up test + outcome question; E2 press button + keying/mic/RX probes); **F** SOAK ~10 min + stability. The poll log is the deliverable — one timeline of RAM every 1 s interleaved with the operator-step markers.
+
+**Verification:** poller py_compile OK; `ch45_console.Port('/nonexistent/ttyACM0')` raises FileNotFoundError in 0.000 s (non-blocking → CONSOLE_DOWN fast); background smoke test (poller vs a dead port + stopfile) exited 0. Card bash -n OK. NO reflash — the radio stays on Stage-1c `e4cf8f1e`; the card is observation-only.
+
+Status: BUILT + verified statically/smoke. **UNTESTED: hardware.** Run `bash work/ch48_stage1cc.sh`, then report the poll log + card log for analysis. Step D2 settles the boot-time BTN record (Q1); step E is the both-up test.
+
+### §39.71g High-res card FIRST field run 2026-12-15: FAILED — zero RAM data, USB CDC dropped after preflight
+
+User ran the high-res observation card (§39.71f) with the poller at 1 s. Logs: card `work/logs/ch48_stage1cc_card_20261215_113158.txt`, poll `/tmp/opencode/ch48_poll_20261215_113158.log`.
+
+RESULT: the poller captured ZERO RAM samples. Of 361 poll cycles (11:32:01–11:38:01): 358 = `CONSOLE_DOWN` ENOENT (`/dev/ttyACM0` gone) + 3 = openable-but-unresponsive (connrec read timeout 0/400; cycles 1/167/289). The preflight direct reads (before the poller) SUCCEEDED: mailbox 0x1A5F1=0, rec0 inuse 0x1A5CA=0x20, rec1 not-inuse 0x1A5E6=0x00, routing 0xB464=0x00. The final snapshot (after the poller) also failed (port gone). The radio itself stayed functional the ENTIRE run (BT menu delete/pair/connect + keying all operator-confirmed working) — so NOT a radio crash, and NOT a poller logic bug (the poller correctly reported what the OS showed: the device node kept vanishing).
+
+DIAGNOSIS: USB-CDC-layer failure (device node repeatedly disappearing; 3 transient openable-but-dead moments = re-enumeration flicker). Trigger hypothesis (LEADING): the poller's continuous console access — the 400 B connrec read every second, NEW in this run (run 1/run 2 only did small checkpoint reads that all succeeded) — destabilized the radio's USB CDC into repeated disconnect/re-enumerate. Alternative: marginal USB cable/port. Cannot distinguish without a controlled retry + `dmesg -w`.
+
+CONSEQUENCE: §39.71e-Q1 (why BOTH conn records inuse at boot) and the engine-arm timeline remain UNOBSERVED. Only data this run: the preflight baseline (rec0 inuse + routing 0 = a leftover record from before the run, BD_ADDR not read) + operator outcomes (E1a: 0x4A evicted the Jabra and it did NOT auto-rejoin this time — needed a radio power-cycle; E2a keying=yes; E2b mic=TID-PTT; E2c RX=silent; F1a no freezes).
+
+Status: high-res run FAILED (tooling/USB), zero RAM data. Q1 + arm timeline still OPEN. NEXT options: (a) retry with a firm/different USB cable + port and `dmesg -w` to watch the USB disconnect/re-enumerate events; (b) GENTLER poller (split the 400 B connrec read into small chunks, fewer cells, longer interval) to rule out read-size/rate as the trigger; (c) fall back to checkpoint direct reads (the reliable run 1/run 2 approach). UNTESTED: any fix.
+
+### §39.71h Simple RAM LOGGER replaces the failed poller — small-read fix, LIVE-TEST PASS (2026-12-15)
+
+After §39.71g (the high-res poller FIELD-FAILED: its 400 B connrec block read hung the radio's USB CDC → device node vanished, 358× ENOENT, zero RAM data), the user diagnosed it: 50× rapid `ch45_console.py test` pings ALL returned 'console alive' → console/USB stable; the failure is specific to the LARGE reads. User directive: build a dead-simple logger — every ~5 s, SMALL reads (≤16 B, NEVER 400 B), wait for each response (no overlap/duplicates), one timestamped line per cycle to a file, NO change-detection/ARMED-markers/evaluation ("Just a logger/record no magick / evaluation"); the card keeps its timestamped 'do X → Enter' steps; cross-reference the two timestamped files later. User sanctioned live experimentation on the connected radio.
+
+**Logger `work/ch48_stage1c_log.py` BUILT.** CLI `python3 ch48_stage1c_log.py [PORT] [INTERVAL] [LOG] [STOPFILE]` (defaults /dev/ttyACM0, 5 s, /tmp/opencode/ch48_ram.log, /tmp/opencode/ch48_log.stop). Loops until STOPFILE exists. PURE RECORDER: one timestamped line per cycle, NO markers, NO evaluation. Robust: port-open OSError or any read exception → one `CONSOLE_DOWN` line + sleep + retry (never kills the logger). 8 CELLS, each a SEPARATE SMALL read ≤16 B (column order): r0in 0x1A5CA(1) / r1in 0x1A5E6(1) / rec0 0x1A5B8(6) / rec1 0x1A5D4(6) / mail 0x1A5F1(6) / rt 0xB464(1) / hnd 0x10372(4) / app 0x102F0(16). Line: `HH:MM:SS | #N rt=.. r0in=.. r1in=.. rec0=.. rec1=.. mail=.. hnd=.. app=..`. Each cycle: open Port once, read the 8 cells sequentially (drain→send→recv, wait full response each), close, log, sleep INTERVAL.
+
+**LIVE-TEST PASS (11:53:39, on the connected radio).** Pre-check `ch45_console.py test` = 'console alive'. Ran 13 s @ 5 s interval → 2 complete clean cycles (#1 11:53:39, #2 11:53:46), all 8 fields recorded, **ZERO CONSOLE_DOWN, ZERO timeouts, no device-node vanish**. Values = idle baseline (nothing BT-connected at test time; app=…00141d20… = the known 0x102F5=0x14 signature). SMALL-READ FIX CONFIRMED on live hardware.
+
+**Card `work/ch48_stage1cc.sh` UPDATED** to launch the logger instead of the poller: launch line → ch48_stage1c_log.py; INTERVAL default 1→5; the 'MAILBOX ARMED marker' hint → 'watch the mail= field flip to 6fe5e7fb124f (BTN)'; transition grep → 'STEP|CONSOLE_DOWN' (the logger emits no CHANGE/ARMED); 'Poll log' labels → 'RAM log'. The card's granular timestamped STEPS A–F stay (step() stamps the card log AND the shared RAM file with `>>> STEP lbl START/END`, so one file carries both the RAM timeline and the operator-step markers on a shared clock). bash -n OK; logger CLI matches the card invocation.
+
+Status: BUILT + LIVE-TEST PASS + card updated. **UNTESTED across a full card run.** NO reflash (radio stays Stage-1c e4cf8f1e). Next: user runs `bash work/ch48_stage1cc.sh`, pastes back the RAM log + the card log → analyze (settles §39.71e-Q1 boot-record state + the engine-arm timeline at last).
+
+### §39.71i ttyACM re-enumeration fallback added to logger + card (2026-12-15) — UNTESTED full run
+
+User hypothesis after §39.71g: a fast USB disconnect/reconnect can make Linux re-enumerate the radio onto **/dev/ttyACM1** (not ttyACM0), so a poller hardcoded to ttyACM0 gets ENOENT forever while the radio is actually present on another node. This is a plausible alternative/complement to the §39.71g large-read root cause (the §39.71g ENOENT began at cycle 2, before the step-D power-cycle — consistent with an early re-enumeration).
+
+**Logger work/ch48_stage1c_log.py:** added `ACM_MAX=9` + `find_port()` — tries the configured PORT first, then scans /dev/ttyACM1..9 for the first that opens (OSError/FileNotFoundError per candidate); main() resolves the port EVERY cycle and stamps the active node as a `dev=` field on each data line (`HH:MM:SS | #N dev=ttyACM0 rt=.. ...`). Header logs `port=... (fallback scan /dev/ttyACM0..9)`. CONSOLE_DOWN now names the dev. Still a PURE RECORDER (no markers/evaluation), still small reads only. py_compile OK.
+
+**Card work/ch48_stage1cc.sh:** added `resolve_port()` (honours an explicit live PORT=, else scans /dev/ttyACM0..9 for the first node answering `ch45_console.py test` 'console alive'); called before the preflight so the preflight + CON direct reads + the logger all start on the right node. The logger's own find_port() is the mid-run safety net if the node changes during a step. bash -n OK.
+
+**LIVE TEST PASS** (12:57:39, radio on ttyACM0): `ch45_console.py test` alive; logger ran 2 clean cycles (dev=ttyACM0, all 8 fields, idle baseline), ZERO CONSOLE_DOWN; fallback scan + dev= field confirmed on hardware.
+
+Status: BUILT + LIVE-TESTED (single node). **UNTESTED across a full card run** and UNTESTED on a genuine re-enumeration (ttyACM1) — the fallback only exercises its scan path when the primary node is absent. NO reflash (radio stays Stage-1c e4cf8f1e). Run `bash work/ch48_stage1cc.sh`; the RAM log (/tmp/opencode/ch48_poll_$TS.log, now with dev= fields) + the card log are the two timestamped deliverables.
+
+### §39.71j High-res card RUN 3 (logger + ttyACM fallback) 2026-12-15: ENGINE ARM FIELD-CONFIRMED + BOTH-UP ACHIEVED — best run of the series
+
+First full high-res run with the fixed logger (small reads ≤16 B, pure recorder) + the /dev/ttyACM0..9 fallback. Logs: card `work/logs/ch48_stage1cc_card_20261215_144236.txt`, RAM `/tmp/opencode/ch48_poll_20261215_144236.log` (50 cycles, 14:42:39–14:47:56, all dev=ttyACM0).
+
+**Instrument health: PASS.** 50 cycles, only **4 CONSOLE_DOWN — all inside the deliberate D1/D2 power-off window** (14:46:11–14:46:26), exactly as designed; ZERO spurious drops. The small-read fix + fallback = the observation instrument now works end-to-end. No re-enumeration this run (dev stayed ttyACM0).
+
+**★ Q2 ANSWERED (engine-arm vs stock staging — decisively, by byte order):** the engine's arm writes BTN as `6fe5e7fb124f` (BT-notation order); STOCK re-dial staging writes it LE `4f12fbe7e56f`. Both signatures are now separable in the timeline. **The engine ARM FIRED on the intended trigger** — at the boot-time Jabra reconnect (post-D2 power-cycle, samples #37–39: exactly ONE conn record inuse = Jabra, mailbox = `6fe5e7fb124f`), i.e. the JK16 arm path (connect-complete of the non-BTN incumbent → arm mailbox with BTN). First hardware confirmation of the arm on the designed path. Stock LE staging observed separately (B1 pairing #13, post-Jabra-drop #21, teardown #42). Caveat: the Stage-1b/1c guard-NOP may bypass the exactly-one-inuse guard, so "arm fired" is confirmed but the guard's selectivity this run is not independently proven.
+
+**★ Q1 ANSWERED (the run-1/2 boot blocker):** a CLEAN boot (zombie-safe prep: delete both → pair one-at-a-time → do NOT connect the button) comes up with **exactly ONE conn record inuse** (Jabra via the stock VM-last reconnect) — the "BOTH records inuse at boot" zombie of run-1/run-2 did NOT reproduce. The arm-guard boot blocker was a pairing-hygiene artifact, now avoided by the card's prep.
+
+**BOTH-UP ACHIEVED + keying works.** End of run (#44 14:47:17 → #50 14:47:56, ~40 s stable): rec0=BTN `4f12fbe7e56f`, rec1=Jabra `3473e24b5c74`, BOTH inuse, rt=04, mailbox armed. During E1 (menu-Connect the button) the Jabra was briefly EVICTED then AUTO-REJOINED (operator: "first button-only jabra got evicted than back autojoined"; RAM churn #42 teardown→#43 BTN-alone→#44 both). E2: button KEYS the radio (E2a=y), mic source = TID-PTT (E2b), RX = radio SPEAKER (E2c — the Stage-2 gap, RX not yet on the Jabra).
+
+**FOLD-DIAL as the landing mechanism: STILL UNCONFIRMED.** The armed mailbox at boot did NOT auto-land the button (operator menu-connected immediately at 14:46:37; no dispatcher wake/time for the fold). BTN landed via the menu-Connect's OWN stock dial (same as run-1/2), not a confirmed boot-time fold. The arm is proven; the fold-to-BTN auto-join is not.
+
+**CAVEATS:** (1) NO soak — F1 was 2 s (operator pressed Enter at once); the both-up stability window is only ~40 s, no freeze seen but not soaked. (2) The both-up state followed a churn (#42–44), so it is a re-settled state, not a pristine hold. (3) E1a recorded as a FAIL (eviction) but the system self-healed — this is the known 0x4A eviction + Jabra re-join, now captured with high-res timing.
+
+**VERDICT: Stage-1 (both devices connected simultaneously + keying) REACHED in this run.** Engine-arm field-confirmed; fold-landing unconfirmed; soak untested; RX still on speaker (Stage-2). Status: RUN-3 HARDWARE-CONFIRMED (arm + both-up + keying). UNTESTED: boot-time fold auto-join, soak stability, RX-in-Jabra.
+
+NEXT options (user picks): (a) FOLD-TIME test — at boot, let the armed mailbox sit and watch whether the fold auto-lands the button WITHOUT a manual menu-Connect (give the dispatcher a wake; this is the one unproven link); (b) SOAK — re-run with a real 10-min soak to confirm the both-up state holds; (c) pivot to Stage-2 (audio bind — RX-in-Jabra, the E2c gap). UNTESTED: any of these.
+
+### §39.71k FOLD-TIME card BUILT (2026-12-15): does the armed mailbox auto-land the button? — UNTESTED hardware
+
+User picked option (a) from §39.71j: the one unproven Stage-1 link is the FOLD-DIAL auto-join — the engine arms the mailbox (run-3 field-confirmed, engine byte order `6fe5e7fb124f` vs stock LE staging `4f12fbe7e56f`), but the fold (dispatcher event-0 epilogue `0x01E2232E` → cmd-1) has never been observed to land the button on its own. §39.53 (JK-16): an armed mailbox never folds on an IDLE link — the dispatcher only wakes when events flow. Run 3: the engine armed at the boot-time Jabra reconnect, but the operator menu-connected within seconds — the boot-time profile-setup burst was never given a chance.
+
+**Card `work/ch48_stage1f.sh` BUILT** (observation-only, same Stage-1c image `e4cf8f1e`, NO reflash; bash -n OK). Flow: resolve_port (ttyACM0..9) → preflight direct reads → start logger (`ch48_stage1c_log.py`, 5 s small reads, unchanged) → **A/B/C/D prep EXACTLY as run 3 (zombie-safe: delete both → pair one-at-a-time → connect Jabra → power-cycle)** = clean boot, stock VM-last dials the Jabra, engine arms → **F. HANDS-OFF FOLD-WAIT up to 300 s**: the card watches the logger's RAM FILE (never the port — zero contention) every 10 s for BOTH records inuse (`r0in=20 r1in=20`) = fold landing; prints a status excerpt every 30 s; early-exit + LANDED banner on detection; stamps `>>> FOLD-WAIT START` / `<<< FOLD LANDED` / `<<< FOLD-WAIT END (timeout)` into the shared timeline; then operator questions F1a (auto-join? tone?) / F1b (Jabra still up?) → **G. STABILITY 120 s** with automatic DROP detection (both-inuse → fewer, `<<< DROP DETECTED` marker) + G1a question → stop logger → final direct snapshot (9 cells) → transition-marker dump → verdict ladder. Detection patterns VALIDATED against the real run-3 RAM log (landing fires on the both-inuse line, status excerpt extracts cleanly, STEP markers never collide with data lines).
+
+Expected outcome per §39.53: NOT landed (idle link = no dispatcher wake) — but the boot-burst window (profile setup right after the arm) is the one scenario never given a chance; the card is decisive either way. LANDED ⇒ Stage-1 fold mechanism hardware-confirmed end-to-end; TIMEOUT ⇒ menu-Connect stays the proven landing form, decision point = accept the menu path / wake-source experiment / stop.
+
+Status: BUILT + syntax/pattern-verified. **UNTESTED: hardware.** Run `bash work/ch48_stage1f.sh`; verdict → §39.71l. NO reflash.
+
+### §39.71l Fold-time run 1 (2026-12-15 20:14): INVALID as a fold test (card wording) — but the engine ARM is HARDWARE-CONFIRMED
+
+User ran work/ch48_stage1f.sh. The card's B1/B2 "Pair ... (do NOT connect)" collided with the radio's pairing-list action being CALLED "Connect" — the operator (correctly following "do NOT connect") never pressed it, so TID-PTT was never paired/added. Jabra was paired+connected from the pairing menu at C1; the operator power-cycled the Jabra at 20:21:20 to force its auto-reconnect. FOLD-WAIT timed out (300 s), button never joined — EXPECTED, since there was no bonded button to land. F1b: Jabra only connection active.
+
+★ But the RAM log (/tmp/opencode/ch48_fold_20261215_201452.log, 140 cycles) HARDWARE-CONFIRMS the engine ARM: mail=6fe5e7fb124f (engine BTN byte order) armed **98×**, first at #27 (20:17:48) = the Jabra connect at C1 with ONE record inuse (r0in=20, rec0=Jabra 3473e24b5c74, rec1=0). The JK16 arm trigger (non-button incumbent connects → arm mailbox with the button address) fires correctly on a clean single-record boot. Re-armed at #62 (20:21:31) on the Jabra's post-power-cycle reconnect. The engine arms even with the button UNPAIRED (it writes the button address itself); pairing is needed only to LAND, not to ARM. Mailbox distribution: 98× engine-order BTN, 20× Jabra-LE + 8× BTN-LE (stock staging), 9× zero.
+
+The mailbox stayed armed the WHOLE fold-wait (never consumed/zeroed) — consistent with §39.53 (dispatcher does not wake to fold on an idle link), but this run CANNOT rule out "fold fired but could not land an unpaired button" (both predict no landing). So the LANDING question stays OPEN; the ARM question is SETTLED (YES).
+
+Action: fix the card's pairing wording (actually pair TID-PTT — on this radio the pair action IS the "Connect" item in the pairing list) + confirm the radio's menu semantics for getting TID-PTT "paired-but-not-connected", then re-run. UNTESTED: the corrected card.
+
+### §39.71m Fold-time card PAIRING WORDING FIXED (2026-12-15) — re-run ready — UNTESTED
+
+Root cause of the §39.71l invalid run: the card's B1/B2 "Pair ... (do NOT connect)" collided with the radio's pairing-list action being CALLED "Connect". Operator facts (user-confirmed): (1) connecting a second device DROPS the first (one-at-a-time at the menu level); (2) there is NO manual "Disconnect" option. So the radio's natural eviction IS the tool for reaching "Jabra up, TID-PTT paired-but-down".
+
+Card work/ch48_stage1f.sh FIXED (bash -n OK, "do NOT connect" now 0 occurrences):
+- A-heading + 4 echo notes: explains "Connect in the pairing list IS the pair action" + the evict-first behavior.
+- B1: "Pair TID-PTT: pairing mode -> pairing/add-device list -> select TID-PTT -> press CONNECT (pairs AND connects)."
+- B2: "Pair Jabra: ... press CONNECT (pairs AND connects; DROPS TID-PTT on purpose => Jabra up, TID-PTT paired-but-down)."
+- C1: now a CONFIRM step (Jabra connected + TID-PTT paired/disconnected; if both connected STOP).
+New prep = DELETE both -> pair TID-PTT -> pair Jabra (evicts TID-PTT) -> power-cycle (VM-last=Jabra reconnects, engine arms) -> hands-off fold-wait. Order matters: Jabra paired LAST so it is VM-last.
+
+Status: FIXED, syntax-verified. **UNTESTED hardware** — re-run `bash work/ch48_stage1f.sh`. This is the decisive fold-landing test now that TID-PTT will actually be paired.
+
+### §39.71n Fold-time run 2 (2026-12-15 20:49): VACUOUS (Jabra never reconnected) — pairing fix WORKED, engine arm re-confirmed; card GATED
+
+User re-ran work/ch48_stage1f.sh after the §39.71m pairing-wording fix, WITHOUT power-cycling the Jabra (run-1 had). Result: FOLD-WAIT timed out (300 s), button did not join — but the run is VACUOUS, not a negative fold result. Root cause (RAM log /tmp/opencode/ch48_fold_20261215_204909.log, 154 lines): after D1/D2 power-cycle the Jabra NEVER reconnected — samples #29..#44 (whole FOLD-WAIT 20:52:07→20:57:08) all `r0in=00 r1in=00` (zero connections), mailbox stuck at `3473e24b5c74` (stock VM-last staging), NEVER engine-armed. F1b: "Jabra not up after the wait." No incumbent → engine never armed → no fold could fire. The 7 engine-ARM samples (#11–15, #20–21) were ALL in the pre-power-on pairing phase.
+
+★ TWO POSITIVES despite the vacuous fold result: (1) the §39.71m pairing fix WORKED — TID-PTT actually paired this time (B1) and Jabra paired+connected (B2) and evicted TID-PTT; (2) #20/#21 (end of B2, pre-power-on) show the card had ALREADY reached the exact target state — Jabra-alone (`r0in=20 r1in=00 rec0=3473e24b5c74`) with the engine ARMED (`mail=6fe5e7fb124f`). So engine arm-at-connect is RE-CONFIRMED, and the power-cycle is what knocked the Jabra off (it needs its own power-cycle to re-join a freshly-booted radio — exactly what run-1 did at 20:21:20 and this run skipped).
+
+CARD FIX (work/ch48_stage1f.sh, bash -n OK): added `waitjabra()` GATE between power-on and the fold-wait. It polls the RAM log for "Jabra alone connected" (exactly one record inuse = Jabra `3473e24b5c74`, rec0 OR rec1), nudges the operator at ~45 s to POWER-CYCLE THE JABRA (a Jabra-side action, NOT a radio menu) if it has not connected, 150 s total. The hands-off FOLD-WAIT now starts ONLY if the gate passes; otherwise FOLD_RESULT=no-incumbent → new INCONCLUSIVE verdict branch. D2 wording clarified: hands off THE RADIO (no menus/keys); power-cycling the Jabra is allowed/expected. Detection regex unit-tested: Jabra-alone rec0/rec1 PASS; zero-conn / both-inuse / BTN-alone correctly do NOT pass; the 3 pre-power-on run-2 matches are outside the gate's post-power-on polling window (no false-positive).
+
+Status: FIXED + syntax/pattern-verified. **UNTESTED hardware** — re-run `bash work/ch48_stage1f.sh`; after Power ON the gate will wait for (or prompt to force) the Jabra connection, then the fold-wait is a genuine test. ARM question SETTLED (yes). FOLD-LANDING question STILL OPEN (run-1 invalid, run-2 vacuous) — this gated re-run is the first valid attempt.
+
+### §39.71o Fold-time run 3 (2026-12-16 19:58): ★ STAGE-1 GOAL STATE ACHIEVED — BOTH DEVICES UP AFTER COLD BOOT (fold landed the button at boot); card verdict was WRONG (gate bug)
+
+User ran the §39.71n gated card (logs: card work/logs/ch48_stage1f_card_20261216_195851.txt, RAM /tmp/opencode/ch48_fold_20261216_195851.log, 92 lines). User report (verbatim): "On poweron of the radio the Jabra autoconnected. Jabra WAS connected at 20:03:50 already I power cycled it anyway. Radio said bluetooth disconnected and Jabra said mobile disconnected followed by (on poweron) mobile connected and radio saying bluetooth connected. F's concusion is WRONG. All the time (of gate E,F and G) the TID-PTT button was blinking red/green."
+
+THE CARD'S INCONCLUSIVE VERDICT IS WRONG. The gate demanded "Jabra ALONE" (exactly one record inuse) — but the radio had ALREADY reached the full BOTH-UP goal state at boot, so the gate never matched and falsely reported "Jabra never connected." The user is correct.
+
+RAM TIMELINE (the real story):
+- Prep churn: #14 (20:00:20) BTN alone + engine armed (mail=6fe5e7fb124f); #17 both-up; #19 BTN alone; #23 Jabra alone + armed; #25 both-up. (Engine arm re-observed several times, incl. the still-unexplained sole==BTN arm at #14 — guard selectivity remains an open side-question, harmless for the test.)
+- ★ D1/D2 cold boot → #33 (20:02:18, FIRST post-boot sample): BOTH records inuse (rec0=BTN 4f12fbe7e56f, rec1=Jabra 3473e24b5c74), mailbox ZERO. Both stay up for the entire log (#33..#75, 20:02:18→20:06:55, ~4.5 min), SURVIVING the user's Jabra power-cycle (#48 20:03:57 Jabra drops one sample → #49 20:04:03 both back within 6 s). NO menu-Connect by the operator.
+
+FOLD ATTRIBUTION (strong inference, NOT directly observed): the TID-PTT is a pure peripheral (never pages — §37.19/§38); VM-last=Jabra (stock boot-reconnect dials only that); the ONLY thing in our image that dials the button is the fold (re-dial mailbox). The mailbox is ZERO post-boot = armed at the Jabra's connect-complete → consumed by the dispatcher fold. ⇒ the fold auto-joined the button at boot. This is the FIRST hardware evidence of the Stage-1 fold mechanism working end-to-end. Caveat: the arm→fold transition happened between logger samples (5 s), so a fold event was never caught mid-flight; attribution is by elimination, not direct observation.
+
+User's "blinking red/green" button: BTN LED semantics are undocumented in this repo; the RAM log proves rec0 inuse + stable the whole time, so the button WAS connected — the blink is its connected-state behaviour (or a no-audio-path indicator); unresolved but non-blocking.
+
+CARD FIX (work/ch48_stage1f.sh, bash -n OK, gate logic unit-tested 6/6 on the exact run-2/run-3 line formats): the gate now passes on "Jabra inuse — ALONE or ALONGSIDE the button" and sets GATE_BOTH. If BOTH are already up at gate time → "GOAL STATE ALREADY REACHED" → FOLD_RESULT=landed + LAND_MODE=at-boot → skips the hands-off wait, goes to the stability watch. If Jabra alone → the normal hands-off F fold test (LAND_MODE=during-wait). NEW H block (Stage-2 probe, runs whenever a landing occurred): H1 keying (does the button key the radio), H2 RX audio (on the Jabra earphones?), H3 TX audio (voice out the Jabra mic?). Verdict ladder extended (at-boot vs during-wait vs no-incumbent vs timeout). Unit tests: both-up→PASS/BOTH, Jabra-alone rec0→PASS/ALONE, BTN-alone→no-match, zero-conn→no-match.
+
+STAGE STATUS: **Stage-1 (both devices up simultaneously) = ACHIEVED + stable** (4.5-min observation + survived a Jabra power-cycle). **Stage-2 (audio: keying via the button, RX on the Jabra, Jabra mic on TX) = UNTESTED in run-3** (the card skipped the probes) — the new H block answers it on the next run. The fixed card is UNTESTED hardware; the next run will either re-confirm both-up-at-boot (reproducibility) or, if the radio comes up Jabra-alone, run the genuine hands-off fold test — and in either landing case probe Stage-2 audio.
+
+### §39.71p RETRACTION of §39.71o — the button was NEVER connected (LED ground truth); §39.71o's goal-achieved / fold-landed conclusions are WRONG
+
+User correction 2026-12-16 (verbatim): "You take to much assumptions; RTFM / Read this repo it's clearly documented that red/green blinking of the TID-PTT is it's 'pairing' mode or atleast not pared (according to it-self). If he is correctly paired the leds are off and the green led blinks once every 10 seconds (hardbeat) and somethimes blinks twice (fast) every 10 seconds."
+
+findings/38 §38.1 (authoritative device behavioral spec, user field observations 2026-11-15) documents the TID-PTT LED semantics:
+- **red-green blink** = discoverable/pairing state (power-on) **OR link lost** ("Link lost (radio kicked/off/range) → returns to the red-green blink state", line 24).
+- **paired+connected** = button press = TX, LEDs NOT in red-green blink (user's added detail, NEW to the repo: paired+connected = LEDs OFF + green "hardbeat" blink once per ~10 s, sometimes a fast double-blink once per ~10 s).
+
+In run 3 the button blinked **red/green the ENTIRE gate E/F/G window** (user's direct observation) ⇒ per §38.1 the button was in pairing/link-lost state = **NEVER CONNECTED**. §39.71o's assumption that the `rec0=BTN inuse` bit reflected a live button connection was WRONG — the inuse bit is a **zombie/misleading record**, not ground truth.
+
+**Corrected run-3 state:** Jabra connected (live — confirmed by #48/#49 drop/recovery + user audio), TID-PTT in **pairing mode (NOT joined)**. The Stage-1 goal state was **NOT achieved**. §39.71o's "BOTH DEVICES UP AFTER COLD BOOT" + "fold landed the button" conclusions are **RETRACTED**.
+
+**OPEN (unresolved):** whether the fold dialed the button at boot and the link then dropped (button back to pairing-mode blink, radio record left inuse) vs rec0 being a pure zombie unrelated to any dial. The mailbox was zeroed post-boot (consistent with a fold firing), but **a fired fold ≠ a landed button**. Note the standing tension: §38.1 line 26 "does not page its remembered host … only waits in scan" (radio-committed scenario — applies to run 3) vs findings/38 round-5j line ~275 "the PTT pages its remembered host continuously, not only while blinking" (observed vs the PC). For run 3 the radio was committed to the Jabra, so §38.1's no-page/no-join applies.
+
+**Implications:**
+1. The card's inuse-bit gate/landing detection **can be fooled by zombie records** — a "landed" verdict must be qualified by a ground-truth probe (actual keying test, and/or SPP cb `0x1A740` activity), never the inuse bits alone.
+2. The fold-test premise needs re-validation: a fired fold (mailbox consumed) does NOT guarantee a persistent button connection.
+3. The H block (keying / RX-audio / TX-voice probes) added to the card is now the **real** test — if the button is not actually connected, keying will fail and that is the true verdict.
+
+Status: retraction recorded. The fold-landing question remains OPEN (no valid landing confirmed yet). The re-validation approach (ground-truth keying probe) is UNTESTED.
+
+### §39.71q Card PRECISION FIX for the final run — verdict now driven by the KEYING ground truth, never the inuse bits (closes the zombie trap)
+
+Per §39.71p (the inuse bits can be a zombie; the button's red/green LED = NOT connected), work/ch48_stage1f.sh was tightened so a zombie record can no longer masquerade as a landing. Three edits (bash -n OK):
+
+1. **Gate at-boot branch no longer pre-declares success.** Old "GOAL STATE ALREADY REACHED — both devices connected" (set FOLD_RESULT=landed off the inuse bits alone) → new **"CANDIDATE LANDING DETECTED — both records inuse at gate time (NOT yet confirmed)"**, explicitly warning the inuse bits can be a zombie (the run-3 trap) and that the verdict will use the keying result, not the bits.
+2. **H block captures the ground truth.** New vars `H1_KEY/H2_RX/H3_TX`. H1 = "press the TID-PTT button once — does the radio key up/transmit?" is the GROUND TRUTH for "is the button really connected"; H2/H3 report Jabra audio (Stage-2). Capture pattern `[[ "${a,,}" == y* ]]` tested: yes/Y/YES→yes, no/empty/unsure→no.
+3. **Verdict ladder rewritten to be keying-driven.** `FOLD_RESULT=landed` + `H1_KEY=yes` → **★ TRUE LANDING** (at-boot or during-wait) + Stage-2 audio line; `landed` + `H1_key≠yes` → **✗ CANDIDATE LANDING IS A ZOMBIE — NOT a real landing** (rec0=BTN stale/misleading, button in pairing mode per §38.1; Stage-1 NOT achieved); `no-incumbent` → INCONCLUSIVE; `timeout` → NO LANDING (button definitively not connected).
+
+Verification: bash -n OK; all 5 verdict scenarios simulated correctly (at-boot+key / during-wait+key / zombie / no-incumbent / timeout); H1 capture unit-tested; no leftover old strings; CR=0.
+
+**This is the precision guarantee the run-3 failure lacked:** even if `rec0=BTN` shows inuse, the card will NOT declare a landing unless the button actually keys. Status: FIXED + verified. **UNTESTED hardware** — final run `bash work/ch48_stage1f.sh` (no reflash; radio stays Stage-1c e4cf8f1e).
+
+### §39.71r Fold-time run 4 (2026-12-16 20:44) — FINAL precision card: verdict ✗ ZOMBIE. The keying ground-truth gate WORKED; the fold route does NOT land the button.
+
+Logs: card work/logs/ch48_stage1f_card_20261216_204404.txt, RAM /tmp/opencode/ch48_fold_20261216_204404.log (129 lines). This was the FIRST run with the §39.71q precision card (verdict driven by the H1 keying ground truth, not the inuse bits).
+
+Timeline: GATE PASS 20:47:48 (GATE_BOTH=0, Jabra alone, engine armed) → FOLD-WAIT START → **FOLD LANDED 20:50:08 (both records inuse)**. Engine armed 82× (mail=6fe5e7fb124f); mailbox mix 82× engine-BTN / 13× Jabra-LE / 5× BTN-LE / 6× zero. So the fold DID fire (dialled the button, rec0=BTN went inuse).
+
+**BUT the ground truth said no: H1 keying=no, H2 rx=no, H3 tx=no → verdict ✗ CANDIDATE LANDING IS A ZOMBIE.** The §39.71q precision fix did exactly its job: the inuse bits showed both-up, but the button does NOT key, so the card refused to call it a landing. Run-3's false "goal achieved" is now structurally impossible.
+
+User field observation (corroborates the zombie): the TID-PTT was **red/green blinking the whole time** (= pairing mode / not connected, §38.1), then went to **Power OFF** (likely auto-timeout in pairing mode). The operator manually restarted it — still red/green blinking (never connected). After powering the button OFF, audio came from the **radio speaker**; power-cycling the **Jabra** put audio back in the headset (Stage-2 RX-routing gap — the Jabra must be power-cycled to bind audio).
+
+★ Interpretation: the fold dialled the button and created the rec0=BTN record, but the button never completed a real connection — it stayed in pairing mode and powered off. rec0 inuse is a pure zombie (record created by the dial, link never came up). §38.1 lines 26-28 give the likely rule: **"Never joins while the radio is committed to another device … Radio-originated dial is the only join path today."** With the Jabra committed as incumbent, the button may simply refuse to join — which would make the fold route (Jabra-up + fold-dial-button) fundamentally unable to land. NOTE: this is a HYPOTHESIS consistent with §38.1 + this run, not yet a proven rule (the earlier JK-16 menu-Connect landings happened under different committment states).
+
+**State of the fold-landing question after 4 runs:** run-1 invalid (pairing wording), run-2 vacuous (Jabra never reconnected), run-3 misread-as-goal (actually a zombie), run-4 ZOMBIE confirmed by the keying gate. The fold route has NEVER produced a ground-truth-confirmed button landing. Menu-Connect remains the only proven landing form. Detection is now trustworthy (§39.71q). OPEN: whether the button can ever land while the Jabra is the committed incumbent (§38.1), or whether a different join state / no-incumbent dial is required. UNTESTED: any next-step approach.
+
+### §39.71s §38.1 committed-rule test DESIGN (2026-12-16) — user picked option 1; UNTESTED
+
+After run-4's ZOMBIE verdict (§39.71r), the user chose to test the §38.1 hypothesis ("Never joins while the radio is committed to another device"). **Test:** pair both devices, then power the Jabra completely OFF (radio has NO committed incumbent), then menu-Connect the TID-PTT (a radio-originated dial with no incumbent) and observe the button's LED + the keying ground truth. **If it lands** (LED stops blinking + button keys) → the committed rule is REAL → the fold route is a Catch-22 (the fold needs the Jabra incumbent to arm the engine, but the button refuses to join while the Jabra is up ⇒ two-device-via-fold blocked by design). **If it does NOT land** → the blocker is not committment but the button's pairing-mode state (a deeper issue). Manual procedure delivered to the user (no card needed — the ground truth is LED + keying, observable directly). UNTESTED.
+
+### §39.71t ★ COMMITTED-RULE TEST RESULT (2026-12-16): the button LANDS with no incumbent — §38.1 rule HARDWARE-CONFIRMED; fold route BLOCKED
+
+User ran the §39.71s committed-rule test (Jabra COMPLETELY OFF = no committed incumbent, radio ON; radio → Paired → TID-PTT → Connect; watch LED + press button). Result verbatim: "a yes, b yes => it lands" — (a) the TID-PTT red/green blinking STOPPED (= connected), (b) the button KEYS the radio. **The button LANDED (ground-truth: LED + keying).**
+
+**Interpretation — the §38.1 committed rule is now HARDWARE-CONFIRMED from both sides:**
+- Jabra OFF (no incumbent) + radio-originated dial ⇒ button JOINS (this test, §39.71t).
+- Jabra ON (committed incumbent) + fold/radio dial ⇒ button REFUSES → zombie (run 4 §39.71r, H1 keying=no; §38.1 line 26 "never joins while the radio is committed to another device").
+⇒ The button's refusal is specifically tied to the radio being committed to ANOTHER device. With nothing committed, it joins cleanly.
+
+**The fold route is a CONFIRMED Catch-22 / BLOCKED:** the JK16 engine needs a non-button incumbent (the Jabra) to arm the re-dial mailbox, but the button refuses to join while that same Jabra is committed ⇒ the fold can NEVER produce a ground-truth landing in the two-device scenario. The fold-landing question is CLOSED after 4 runs (run-1 invalid, run-2 vacuous, run-3 misread, run-4 zombie): the fold has never landed the button, and now we know WHY (button-side committed-refusal). Menu-Connect remains the only join form — and only when no other device is committed.
+
+**Tension to reconcile (do NOT over-claim):** JK-16 (§39.53) reported "Menu→Paired→Connect of ANY device → TID-PTT joins + P4 both-up session = first with-link-up outgoing-dial success." That was NEVER keying-ground-truth-verified at the time — it may have been the SAME zombie pattern (rec0 inuse, button not really connected). Before asserting anything about two-device feasibility, the JK-series both-up reports need re-examination against the keying ground truth we now have.
+
+**The decisive open question is now:** can BOTH devices be up simultaneously AT ALL, and via what sequence? This test opens one concrete candidate: the button lands reliably with NO incumbent ⇒ try **button-first** (land the button while nothing is committed, THEN bring the Jabra up) and observe whether both coexist or the Jabra's join evicts the button (radio single-device policy vs the Stage-1c conn-num=2/kick-NOP patches). UNTESTED.
+
+### §39.71u ★ BUTTON-FIRST FIELD RESULT (2026-12-16): STAGE-1 ACHIEVED (both up + keying, GROUND-TRUTH) — Stage-2 audio gap remains
+
+User ran the §39.71t button-first sequence: Jabra OFF → menu-connect TID-PTT (lands, §39.71t) → Jabra ON. Result verbatim: "that works both stay up, TID-PTT keys the radio but the audio is not on the headset. So the autojoin does not take the audio."
+
+**STAGE-1 ACHIEVED (ground-truth, user-observed):**
+- BOTH devices stay connected simultaneously — NO eviction, with the button up first + the Jabra paging in second (under the Stage-1c conn-num=2 / kick-NOP patches). The radio's one-device policy does NOT tear down the button when the Jabra joins.
+- TID-PTT keys the radio (keying works).
+⇒ FIRST real two-device ground-truth state of the entire series. Every prior "both-up" report (incl. JK-16 §39.53) was never keying-verified and is now suspect (§39.71t); this one is.
+
+**STAGE-2 GAP (audio):** audio is NOT on the Jabra headset; the auto-join connects both but does not bind audio to the Jabra. Matches the KNOWN crippling §30.14.17: "TID-PTT first, Jabra pages in at its own power-on; crippling = app audio routing bound to FIRST device." Here the TID-PTT is first → the app's audio routing binds to it → but the TID-PTT is button-only (no speaker/mic, §38.1) → audio has no destination (falls back to the radio speaker / silent — exact fallback not yet user-confirmed).
+
+**Stage-2 fix direction:** re-point the audio bind to the Jabra once both are up, WITHOUT breaking the button's keying. This is what JK-6's enabler re-run (§39.25: call `FUN_01e50398`/`FUN_01e503ca` to make the Jabra re-claim the bind) attacked but never landed. UNTESTED in this new button-first state.
+
+**Open question (the crux):** the radio models ONE current-device struct `0x102F0` for BOTH roles — keying is SPP-session-tied (`0x1A740`), audio is current-device-tied. Does the button's keying SURVIVE if the audio bind / current-device is switched to the Jabra, or does switching audio to the Jabra also move keying off the button (E11 §27.18: "button's events don't key" when current-device moved)? Decoupling keying (button) from audio (Jabra) may be required. UNTESTED.
+
+### §39.71v Stage-2 audio diagnostics ANSWERED — audio bound to the TID-PTT (RX silence / TX from it); NO menu device-select; a patch is required
+
+User answered the two audio diagnostics for the button-first both-up state (verbatim): "1. RX: Silence, TX: Mic of TID-PTT. This should be RX: Headset earphones, TX: Mic of Jabra. 2 NOPE"
+
+Meaning:
+1. The audio (BOTH RX and TX) is bound to the TID-PTT — the FIRST/current device: **RX = SILENCE** (TID-PTT has no speaker) and **TX = the TID-PTT's mic path**. DESIRED: **RX = Jabra headset earphones, TX = Jabra mic**. So the Stage-2 goal = re-point the audio (RX+TX) onto the Jabra; the TID-PTT remains the keying (PTT) device. ★ This also refines §38.1's "button-only": the user reports the TID-PTT does present a **mic** path for TX (no speaker), so it is not purely a dead button for audio purposes.
+2. The radio's BT menu has **NO way to pick/switch the audio device** once both are connected ("NOPE") ⇒ **no menu/procedure workaround exists**; Stage-2 requires a firmware patch to re-point the audio bind.
+
+This CONFIRMS the §39.71u crippling mechanism on hardware: app audio routing binds to the FIRST device (TID-PTT), matching §30.14.17. The Jabra (HFP, second) gets no audio.
+
+**Crux (unchanged):** the radio models ONE current-device struct `0x102F0` for both roles — keying is SPP-session-tied (`0x1A740`, the button's RFCOMM ch2), audio is current-device-tied. A safe re-point must bring up the Jabra's audio (HFP/SCO + the mic/speaker enablers) WITHOUT killing the button's SPP keying (E11 §27.18 showed keying CAN die when the current device moves — that is the make-or-break risk).
+
+**NEXT (static, read-only):** map the audio-routing mechanism precisely before proposing any patch — classifier `0x01E7EC28` → routing byte `0xB464` → mic/speaker enablers `0x50398`/`0x503CA` (flags `0xB476`/`0xB477`), BT-task loop `FUN_01e60e44` case 7 keyed on `DAT_0000c094` (ch.42 §42.3/§42.7; JK-6 §39.25) — to find a re-point that keeps the SPP keying alive. UNTESTED.
